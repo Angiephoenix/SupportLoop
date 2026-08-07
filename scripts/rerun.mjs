@@ -9,6 +9,11 @@
 //   parameters  -> did the customer run the same request that was reported
 //   response    -> did the platform behave the same way
 //
+// When both searches share a cache key their parameters are identical, which
+// makes them one search rather than two. One search has one stored response,
+// so the response comparison is skipped instead of being run against itself.
+// Reporting "identical" there would be an observation about our own cache.
+//
 // This is deliberately a smaller claim than "reproduces the bug". A tool cannot
 // reproduce an arbitrary bug. It can re-run a reported search and show what
 // came back. 479 of 943 issues carry a playground link, so that path exists
@@ -138,6 +143,10 @@ export function parsePlaygroundUrl(rawUrl) {
 
 // Cache key. Parameters sorted so ordering never produces a second entry for
 // the same search. The API key is not in params and so is never hashed.
+//
+// The key doubles as an identity test for two searches. Two links that parse
+// to the same parameters produce the same key, and that is the whole of what
+// "the same search" means here.
 export function cacheKey(params) {
   const canonical = Object.keys(params)
     .sort()
@@ -189,6 +198,10 @@ export function resultShape(payload) {
 // Compares two response shapes. The parameter comparison asks whether the same
 // request was sent. This asks whether the platform behaved the same way, which
 // is a different question and can be the more informative one.
+//
+// It is only meaningful when the two requests are different. Two identical
+// requests resolve to one cache entry, and comparing that entry with itself
+// says nothing about SerpApi. printCustomerRerun guards for that case.
 export function compareResultShapes(a, b) {
   const shapeA = resultShape(a);
   const shapeB = resultShape(b);
@@ -284,17 +297,36 @@ async function spendOne(now) {
 
 // ---- Reproducibility -------------------------------------------------------
 // Exported so verdict.mjs can import this rather than keeping its own copy.
-// Three conditions, all meaning the same thing: there is no search to run.
+//
+// The block is called LIVE RE-RUN and the question it answers is whether there
+// is a search to run. Both conditions below are about genuine impossibility:
+// there is no engine to send the request to. Nothing else belongs here.
+//
+// A type-label condition used to sit here as well, blocking every
+// "type: feature" issue. It was removed because it gated an investigation on
+// classification metadata rather than on runnable evidence. A label is somebody's
+// filing decision. Whether the body carries an executable search is observable.
+//
+// Measured before the change, with scripts/count-reproducible.mjs against the
+// 943-issue corpus:
+//   259 issues changed state. 155 became eligible for a rerun, 104 moved to
+//   no_search because they carry no playground link.
+//   Of the 155, 151 (97.4%) carry a first link with parameters beyond engine.
+//   The remaining 4 have an engine-only first link.
+//   165 "type: feature" issues stayed blocked because the existing prefix
+//   conditions still returned a not-reproducible reason after the label was
+//   removed.
+//
+// The issue argument is retained in the signature although it is now unused.
+// verdict.mjs calls this with both arguments, and the parameter is the natural
+// place for any future condition that reads the issue body rather than its
+// prefix.
 export function notReproducibleReason(issue, docEngine) {
   if (docEngine === null) {
     return 'issue has no engine prefix';
   }
   if (NON_ENGINE_PREFIXES.has(docEngine)) {
     return `prefix "${docEngine}" is an account or platform category, not an engine`;
-  }
-  const labels = (issue.labels || []).map((l) => l.trim().toLowerCase());
-  if (labels.includes('type: feature')) {
-    return 'issue is labelled type: feature, so there is no current behaviour to reproduce';
   }
   return null;
 }
@@ -329,6 +361,9 @@ async function callSerpApi(params, apiKey) {
 // Parse, check the cache, check the budget, send at most one request.
 // Shared by the issue path and the customer path so the two can never diverge
 // in how they strip parameters, key the cache, or spend budget.
+//
+// Every outcome that got as far as parsing carries its cacheKey. That key is
+// what lets the caller tell one search from two.
 export async function runSearchFromLink(
   link,
   { apiKey, now = new Date(), sourceIssue = null, reranLabel = RERAN_LABEL_ISSUE } = {}
@@ -345,8 +380,8 @@ export async function runSearchFromLink(
     };
   }
 
-  const base = { link, parsed };
   const key = cacheKey(parsed.params);
+  const base = { link, parsed, cacheKey: key };
   const stored = await readFromStore(key);
   const storedAge = stored ? ageInDays(stored.payload?.retrievedAt, now) : null;
   const storedIsUsable =
@@ -498,13 +533,33 @@ function summariseResult(body) {
   return lines;
 }
 
+// How long ago a result was retrieved, at the coarsest unit that still tells
+// the truth. "just now" once meant anything under a day, so an entry pulled at
+// 07:21 still read as "just now" at 12:29. Each rung below is a claim the
+// timestamp actually supports. A live run has an age of zero and keeps
+// "just now", which is accurate. Clock skew produces a negative age and lands
+// in the same rung, which errs toward saying less.
 function describeAge(outcome) {
   if (!outcome.retrievedAt) return 'at an unrecorded time';
-  if (outcome.ageDays !== null && outcome.ageDays < 1) {
+  if (outcome.ageDays === null || outcome.ageDays === undefined) {
+    return `on ${outcome.retrievedAt}`;
+  }
+
+  const days = outcome.ageDays;
+  const hours = days * 24;
+  const minutes = hours * 60;
+
+  if (minutes < 1) {
     return `just now (${outcome.retrievedAt})`;
   }
-  const days = outcome.ageDays === null ? null : outcome.ageDays.toFixed(1);
-  return days === null ? `on ${outcome.retrievedAt}` : `${days} days ago (${outcome.retrievedAt})`;
+  if (minutes < 60) {
+    const whole = Math.round(minutes);
+    return `${whole} minute${whole === 1 ? '' : 's'} ago (${outcome.retrievedAt})`;
+  }
+  if (hours < 24) {
+    return `${hours.toFixed(1)} hours ago (${outcome.retrievedAt})`;
+  }
+  return `${days.toFixed(1)} days ago (${outcome.retrievedAt})`;
 }
 
 function printOutcomeBody(outcome, label) {
@@ -582,8 +637,23 @@ export function printCustomerRerun(customerOutcome, issueOutcome) {
 
   if (customerOutcome.state !== STATE_RERAN || issueOutcome.state !== STATE_RERAN) return;
 
-  const shapeCmp = compareResultShapes(customerOutcome.result, issueOutcome.result);
   console.log('\nResponse comparison, did the platform behave the same way:');
+
+  // Identical parameters produce an identical cache key, so both paths read
+  // one stored payload. Diffing it against itself would always report
+  // "identical", and that would be a fact about our cache rather than about
+  // SerpApi. Say what is true instead: this is one search.
+  const sameSearch =
+    Boolean(customerOutcome.cacheKey) &&
+    customerOutcome.cacheKey === issueOutcome.cacheKey;
+
+  if (sameSearch) {
+    console.log('  Both searches carry the same parameters, so this is one search. It ran once and the same stored response was served to both paths.');
+    console.log('  There is one response here, so there is nothing to compare it against. Whether a second run of that search returns the same thing is a separate question, and this tool runs a reported search once.');
+    return;
+  }
+
+  const shapeCmp = compareResultShapes(customerOutcome.result, issueOutcome.result);
 
   if (shapeCmp.identical) {
     console.log('  both responses returned the same result arrays with the same counts.');
@@ -599,12 +669,8 @@ export function printCustomerRerun(customerOutcome, issueOutcome) {
     }
     // The reading depends on the request comparison above, so it is stated
     // rather than left implicit. Different requests explain different
-    // responses. Identical requests do not.
-    if (paramCmp.identical) {
-      console.log('  The requests were identical and the responses differ. That difference is evidence in itself.');
-    } else {
-      console.log('  The requests also differed, so this difference may follow from that. Compare again with matching parameters before drawing a conclusion.');
-    }
+    // responses.
+    console.log('  The requests differed, so this difference may follow from that. Compare again with matching parameters before drawing a conclusion.');
   }
 }
 
