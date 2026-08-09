@@ -112,7 +112,7 @@ The verdict layer currently evaluates four independent signals:
 1. the query engine matches the top issue's engine;
 2. the top final score is at least 1.5x the second result;
 3. at least two distinct non-engine query terms appear in the top issue;
-4. the top three returned results share the same engine.
+4. the top three pre-engine-multiplier BM25 results share the same engine.
 
 Current tiers are:
 
@@ -120,7 +120,7 @@ Current tiers are:
 - **Possible:** 2 or 3 signals
 - **Weak:** 0 or 1 signal
 
-Signal 4 currently observes the post-multiplier result order. That definition is under review and is listed below as open design work rather than treated as settled.
+Signal 4 deliberately observes the raw BM25 ranking before engine-aware scoring. Signal 1 already checks direct engine agreement, and the production matcher already uses the engine multiplier. Keeping Signal 4 pre-multiplier makes it independent evidence about whether the strongest lexical candidates naturally concentrate on one engine instead of awarding confidence for engine consistency created by the multiplier itself.
 
 ## Repository-state interpretation
 
@@ -357,7 +357,6 @@ These are known boundaries of the current build, not hidden assumptions:
 - **Open-issue corpus:** automated retrieval currently excludes closed issues.
 - **Single-engine query detection:** a description naming multiple engines resolves to one detected engine.
 - **Multi-prefix issue titles:** engine extraction is based on the first bracketed title prefix, so issues carrying more than one engine prefix can be harder to match reliably.
-- **Signal 4:** the "top three share the same engine" confidence signal currently observes post-multiplier ranking; a pre-multiplier BM25 definition is under review.
 - **Structured investigation context:** Intake currently carries some supplied evidence through the query text. A dedicated `InvestigationContext` must land before Response Body becomes live evidence.
 - **Playground selection:** the issue re-run uses the first Playground link deterministically and reports when more than one exists.
 - **Evidence relevance for runnable links:** the current re-run layer establishes technical runnability and shows what a reported search returned, but it does not yet classify whether that execution is direct reproduction evidence, relevant baseline evidence, or executable context that does not materially answer the investigation question. That distinction should be represented in the structured investigation model and Timeline rather than inferred from issue type.
@@ -388,7 +387,7 @@ Deferred beyond the first release:
 - Learning Center
 - Playground Builder
 
-The near-term sequence is to settle Signal 4 and then make the investigation replayable through a first-class Investigation Timeline. A structured `InvestigationContext` must land before Response Body becomes live evidence.
+The next near-term architectural step is to make the investigation replayable through a first-class Investigation Timeline. A structured `InvestigationContext` must land before Response Body becomes live evidence.
 
 ---
 

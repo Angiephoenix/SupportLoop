@@ -297,6 +297,12 @@ export function search(idx, queryText, knownEngines) {
 
   const queryEngine = detectEngineInQuery(queryText, knownEngines);
 
+  // Build one evidence-filtered candidate pool, then expose two views of it:
+  //   preMultiplierResults -> raw BM25 order, used by confidence Signal 4
+  //   results              -> production order after engine-aware scoring
+  //
+  // Signal 4 deliberately observes the raw ranking so engine consistency is
+  // independent evidence rather than a property created by the multiplier.
   const scored = idx.docs
     .map((doc) => {
       const { total: rawScore, termContributions } = scoreDoc(doc, expandedTerms, idx);
@@ -314,11 +320,23 @@ export function search(idx, queryText, knownEngines) {
     .map((r) => {
       const multiplier = engineMultiplier(r.doc.engine, queryEngine);
       return { ...r, multiplier, finalScore: r.rawScore * multiplier };
-    })
+    });
+
+  const preMultiplierResults = [...scored]
+    .sort((a, b) => b.rawScore - a.rawScore)
+    .slice(0, TOP_RESULTS);
+
+  const results = [...scored]
     .sort((a, b) => b.finalScore - a.finalScore)
     .slice(0, TOP_RESULTS);
 
-  return { results: scored, queryTerms: expandedTerms, expansions, queryEngine };
+  return {
+    results,
+    preMultiplierResults,
+    queryTerms: expandedTerms,
+    expansions,
+    queryEngine,
+  };
 }
 
 // ---- Reporting -------------------------------------------------------

@@ -337,7 +337,7 @@ function engineTokensOf(queryEngine) {
   return new Set(queryEngine.split(' ').filter(Boolean));
 }
 
-function computeConfidenceSignals({ results, queryEngine }) {
+function computeConfidenceSignals({ results, preMultiplierResults, queryEngine }) {
   const top = results[0];
   const second = results[1];
 
@@ -389,24 +389,30 @@ function computeConfidenceSignals({ results, queryEngine }) {
     reason: `${nonEngineHits.size} non-engine term(s) matched: ${[...nonEngineHits].join(', ') || '(none)'}`,
   });
 
-  // d. The top three results share the same engine
+  // d. The top three pre-multiplier BM25 results share the same engine.
+  //
+  // This signal intentionally observes ranking before engine-aware scoring.
+  // Signal 1 already checks direct engine agreement, and the production
+  // ranking already uses the engine multiplier. Reading the post-multiplier
+  // order here would award confidence for engine consistency that the matcher
+  // itself created instead of measuring independent lexical concentration.
   let topThreeShareEngine = false;
   let topThreeReason;
-  if (results.length < 3) {
-    topThreeReason = `only ${results.length} result(s) returned, need 3 to compare`;
+  if (preMultiplierResults.length < 3) {
+    topThreeReason = `only ${preMultiplierResults.length} pre-multiplier result(s) returned, need 3 to compare`;
   } else {
-    const [r1, r2, r3] = results;
+    const [r1, r2, r3] = preMultiplierResults;
     if (r1.doc.engine === null) {
-      topThreeReason = 'top result has no engine prefix';
+      topThreeReason = 'top pre-multiplier result has no engine prefix';
     } else if (r1.doc.engine === r2.doc.engine && r2.doc.engine === r3.doc.engine) {
       topThreeShareEngine = true;
-      topThreeReason = `all three resolve to "${r1.doc.engine}"`;
+      topThreeReason = `all three pre-multiplier results resolve to "${r1.doc.engine}"`;
     } else {
-      topThreeReason = `engines differ: "${r1.doc.engine}", "${r2.doc.engine}", "${r3.doc.engine}"`;
+      topThreeReason = `pre-multiplier engines differ: "${r1.doc.engine}", "${r2.doc.engine}", "${r3.doc.engine}"`;
     }
   }
   signals.push({
-    label: 'The top three results share the same engine',
+    label: 'The top three pre-multiplier BM25 results share the same engine',
     passed: topThreeShareEngine,
     reason: topThreeReason,
   });
@@ -570,7 +576,11 @@ async function main() {
 
   const idx = buildIndex(issues);
   const knownEngines = await loadKnownEngines();
-  const { results, queryEngine } = search(idx, queryText, knownEngines);
+  const { results, preMultiplierResults, queryEngine } = search(
+    idx,
+    queryText,
+    knownEngines
+  );
 
   console.log(`Query: "${queryText}"\n`);
 
@@ -595,7 +605,13 @@ async function main() {
     now
   );
 
-  printConfidence(computeConfidenceSignals({ results, queryEngine }));
+  printConfidence(
+    computeConfidenceSignals({
+      results,
+      preMultiplierResults,
+      queryEngine,
+    })
+  );
 
   // Block 4 is printed by rerun.mjs, which owns both the four states and the
   // reproducibility rules. Keeping that logic in one file means the state a
