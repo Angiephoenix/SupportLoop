@@ -208,13 +208,25 @@ export function printEvidencePanel(state) {
   }
 }
 
+// The handoff is printed for a human to copy into a POSIX shell. Customer
+// text is untrusted input, so it must not be interpolated inside double quotes:
+// command substitutions, backticks and variables would still expand there.
+// Single-quote the whole argument and escape embedded single quotes using the
+// standard POSIX sequence: close quote, escaped quote, reopen quote.
+export function shellQuote(value) {
+  const s = String(value ?? '');
+  return `'${s.replace(/'/g, "'\\''")}'`;
+}
+
 function printHandoff(state) {
   console.log('\n=== 0b. READY TO INVESTIGATE ===\n');
   const query = state.text.replace(/\s+/g, ' ').trim();
-  console.log(`node scripts/verdict.mjs "${query}"`);
+  console.log(`node scripts/verdict.mjs ${shellQuote(query)}`);
   if (state.playgroundLink) {
     console.log('\nand for the customer search comparison:\n');
-    console.log(`node scripts/rerun.mjs "${query}" --link "${state.playgroundLink}"`);
+    console.log(
+      `node scripts/rerun.mjs ${shellQuote(query)} --link ${shellQuote(state.playgroundLink)}`
+    );
   }
 }
 
