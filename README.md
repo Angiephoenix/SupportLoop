@@ -30,13 +30,16 @@ Four principles govern the current build:
 
 ## Current state
 
-SupportLoop is currently a **CLI investigation prototype** with the Stage 1 investigation path implemented:
+SupportLoop is currently a **CLI investigation prototype** with the Stage 1 investigation path implemented and persisted as a replayable Investigation Timeline.
 
 ```text
 Customer description
         |
         v
 Guided Intake
+        |
+        v
+Investigation artifact created
         |
         v
 Issue Matching
@@ -54,8 +57,12 @@ Live Re-run of Reported Search
         |                             |
         | customer Playground URL     | no customer URL
         v                             |
+Customer Search Re-run                |
+        |                             |
+        v                             |
 Request Parameter Comparison          |
         |                             |
+        v                             |
 Response Shape Comparison             |
         +---------------+-------------+
                         |
@@ -64,9 +71,138 @@ Response Shape Comparison             |
                         |
                         v
         Customer Communication Strategy
+                        |
+                        v
+              Investigation Timeline
 ```
 
-The current decision logic is deliberately deterministic. A model does not choose intake questions, repository-state meanings, re-run eligibility, or confidence tiers.
+The current decision logic is deliberately deterministic. A model does not choose intake questions, repository-state meanings, re-run eligibility, confidence tiers, Timeline statuses, or the next support action.
+
+The canonical Stage 1 flow is:
+
+```text
+intake.mjs
+  -> data/investigations/<id>.json
+  -> verdict.mjs --investigation <path>
+  -> same JSON artifact updated after each step
+```
+
+The JSON artifact is the source of truth. The printed Timeline is a compact view of that artifact.
+
+## Investigation artifact and Timeline
+
+`scripts/investigation.mjs` owns the shared investigation artifact contract.
+
+The top-level v1 shape is deliberately small:
+
+```text
+schemaVersion
+investigation
+context
+timeline
+```
+
+No speculative top-level artifact families are added before they have a live consumer.
+
+### Investigation identity and persistence
+
+Each investigation receives:
+
+- a UUID;
+- `createdAt`;
+- `updatedAt`;
+- a local path under `data/investigations/`.
+
+Investigation writes use an atomic sibling temporary file followed by rename. The artifact is updated after each downstream Stage 1 step so an interrupted investigation does not need to be reconstructed from terminal output.
+
+`data/` is gitignored. Investigation artifacts are local working evidence, not committed repository data.
+
+### InvestigationContext
+
+Current context keeps the customer's report separate from structured evidence.
+
+It currently contains:
+
+- `customerDescription`;
+- `matcherQueryText`;
+- live Engine evidence;
+- live Playground URL evidence.
+
+`matcherQueryText` is derived from the customer description with Playground URLs removed. A manually supplied engine is stored as structured evidence and is not appended to matcher prose.
+
+The original customer wording is preserved for investigation context except credential-bearing request parameters are sanitized before persistence.
+
+Locked evidence categories are not added to current context as empty future fields. They remain visible in the Guided Intake Timeline snapshot with their `not requested` status and unlock reason until they have a live consumer.
+
+### Timeline semantics
+
+Every Stage 1 Timeline step uses exactly one orchestration status:
+
+- `completed`
+- `skipped`
+- `failed`
+
+These statuses describe whether the investigation step executed. They do not replace domain-specific outcomes.
+
+For example, Live Re-run still has its own four machine states:
+
+- `reran`
+- `no_search`
+- `not_reproducible`
+- `failed`
+
+A re-run step can therefore be Timeline `completed` while its nested domain outcome is `no_search` or `not_reproducible`. A re-run step is Timeline `skipped` only when orchestration does not attempt that step, such as when no issue matched or no customer Playground URL was supplied. A re-run domain state of `failed` maps to Timeline `failed`.
+
+Every skipped or failed step carries a reason.
+
+The current Stage 1 Timeline is:
+
+1. `guided_intake`
+2. `issue_matching`
+3. `repository_state`
+4. `match_confidence`
+5. `reported_search_rerun`
+6. `customer_search_rerun`
+7. `request_comparison`
+8. `response_shape_comparison`
+9. `next_best_action`
+10. `customer_communication_strategy`
+
+If Issue Matching finds no candidate above the evidence floor, `issue_matching` is still `completed`, because the matcher did its job. Every downstream Stage 1 step is then persisted as `skipped` with the reason that no issue matched above the evidence floor.
+
+### Replay evidence
+
+The Timeline stores enough structured evidence to understand how the investigation reached its result without rerunning SupportLoop.
+
+Issue Matching records:
+
+- matcher query text;
+- detected query engine;
+- structured engine supplied by Intake when present;
+- effective engine used for matching;
+- query terms;
+- production ranking;
+- pre-multiplier BM25 ranking;
+- per-term contributions;
+- raw score;
+- engine multiplier;
+- final score;
+- selected issue;
+- exact corpus provenance.
+
+Corpus provenance includes:
+
+- path;
+- SHA-256;
+- byte size;
+- modified timestamp;
+- issue count.
+
+The SHA-256 is the exact corpus identity. The modified timestamp is descriptive provenance, not identity.
+
+Re-run steps persist execution provenance and the response evidence needed by downstream comparison.
+
+When the reported and customer requests resolve to the same cache key, SupportLoop stores the response once and records a reference from the customer path to the reported-search observation. It does not persist the same response twice and present one observation as two.
 
 ## Guided Intake and the evidence contract
 
@@ -84,7 +220,25 @@ Engine is asked first because it can change which repository issues rank as cand
 
 If evidence is already present in the customer's description, Intake detects it instead of asking again. A skipped answer does not block the investigation.
 
-The handoff commands printed by Intake shell-quote customer-controlled arguments before they are copied into a POSIX shell. Intake does not itself load `.env.local`; if a copied handoff may perform a live request, either export `SERPAPI_KEY` in the shell first or run the target command with `--env-file=.env.local`.
+Guided Intake owns evidence provenance because it knows whether evidence was:
+
+- detected;
+- supplied;
+- skipped;
+- invalid;
+- not requested.
+
+Intake creates the investigation artifact before the first Timeline step completes, then records the Guided Intake result into that artifact.
+
+Current context keeps only the evidence categories that are live now. The full evidence-contract snapshot, including locked categories, is preserved inside the `guided_intake` Timeline result.
+
+Intake prints one canonical downstream handoff:
+
+```bash
+node scripts/verdict.mjs --investigation 'data/investigations/<id>.json'
+```
+
+The old split handoff between Verdict and Re-run is no longer the canonical workflow. `scripts/rerun.mjs` remains available as a standalone manual and diagnostic entry point.
 
 ## Issue matching
 
@@ -104,6 +258,8 @@ Current matching behavior includes:
 - top-result diagnostics showing raw BM25 score, engine multiplier, final score, and strongest term contributions.
 
 The matcher returns up to ten candidates. It ranks candidates; it does not declare that an issue is a duplicate.
+
+The normal direct matcher entry point remains available. Investigation orchestration can additionally supply a structured engine from Guided Intake so engine evidence does not need to be injected into query text.
 
 ### Match confidence
 
@@ -181,6 +337,8 @@ Before a Playground request is sent, SupportLoop removes:
 - `newPara`, which is a Playground-interface parameter rather than a search parameter;
 - `no_cache`, so an old report cannot force a fresh paid search unnecessarily.
 
+Credential safety also applies to durable investigation artifacts. `api_key` query parameters are removed before customer request evidence becomes persisted investigation provenance, and the shared investigation writer defensively omits secret-named object properties.
+
 If a Playground URL omits `engine`, SupportLoop uses the Playground default of `google`.
 
 Other controls:
@@ -192,6 +350,14 @@ Other controls:
 - there is no pagination loop or automatic retry;
 - stale cached evidence is clearly labeled when it must be used as a fallback.
 
+For no-credit validation, explicitly remove an exported key from the process environment:
+
+```bash
+env -u SERPAPI_KEY node scripts/verdict.mjs --investigation 'data/investigations/<id>.json'
+```
+
+This matters because a shell-level `SERPAPI_KEY` remains available even when `--env-file` is omitted.
+
 ### Customer vs reported search
 
 When both paths run, SupportLoop performs two different comparisons:
@@ -199,7 +365,7 @@ When both paths run, SupportLoop performs two different comparisons:
 - **Parameter comparison:** did the customer run the same request that was reported?
 - **Response-shape comparison:** did the two responses return the same top-level result arrays and counts?
 
-If both links resolve to the same cache key, SupportLoop treats them as one search with one stored response. It does not compare a response against itself and call that evidence.
+If both links resolve to the same cache key, SupportLoop treats them as one search with one stored response. It does not compare a response against itself and call that evidence. The customer re-run Timeline record references the reported-search observation instead of persisting a duplicate response payload.
 
 If the requests differ, response differences are reported with an explicit warning that the parameter difference may explain the response difference.
 
@@ -216,20 +382,25 @@ The currently verified snapshot was pulled on **3 August 2026** and contains:
 
 Because the corpus is open-only, absence from this snapshot is **not** evidence about closed issues. In particular, terminal labels such as `completed` and `wontfix` require separate closed-issue verification when repository-wide behavior matters.
 
+Every investigation that performs Issue Matching records exact corpus provenance, including the SHA-256 of `data/issues.json`, so the ranking evidence can be tied to the precise snapshot used.
+
 ### Corpus tools
 
 `scripts/fetch-issues.mjs`
+
 - fetches all open issues from `serpapi/public-roadmap`;
 - excludes pull requests;
 - writes a trimmed local snapshot to `data/issues.json`.
 
 `scripts/inspect-corpus.mjs`
+
 - reports evidence completeness, type cross-tabs, prefixes, status counts, age, and staleness;
 - writes `data/prefixes.txt`;
 - prints an explicit UTC report timestamp;
 - uses one shared timestamp for all time-relative calculations.
 
 `scripts/audit-status-combinations.mjs`
+
 - audits exact status combinations in the open snapshot;
 - checks same-family conflicts across priority/planning, workflow, and outcome;
 - reports unknown and missing status labels;
@@ -241,7 +412,7 @@ Run commands from the repository root.
 
 ### Prerequisite
 
-Use **Node.js 20.6+** for the commands shown below. The current scripts rely on the platform `fetch` API, and the examples that load `.env.local` use Node's built-in `--env-file` flag.
+Use **Node.js 20.6+** for the commands shown below. The current scripts rely on the platform `fetch` API, and examples that load `.env.local` use Node's built-in `--env-file` flag.
 
 ### 1. Build or refresh the local issue corpus
 
@@ -263,10 +434,24 @@ Audit repository-state combinations when needed:
 node scripts/audit-status-combinations.mjs
 ```
 
-### 2. Start with Guided Intake
+### 2. Start a canonical investigation with Guided Intake
 
 ```bash
 node scripts/intake.mjs "Google Shopping is returning duplicate results across pages"
+```
+
+If the Engine or Playground URL is missing, Intake asks only for the live evidence it can immediately use.
+
+Intake creates:
+
+```text
+data/investigations/<id>.json
+```
+
+and prints the canonical continuation command:
+
+```bash
+node scripts/verdict.mjs --investigation 'data/investigations/<id>.json'
 ```
 
 Dry-run the question selection without prompting:
@@ -275,13 +460,7 @@ Dry-run the question selection without prompting:
 node scripts/intake.mjs "Google Shopping is returning duplicate results across pages" --dry
 ```
 
-### 3. Inspect matcher candidates directly
-
-```bash
-node scripts/match.mjs "Google Shopping is returning duplicate results across pages"
-```
-
-### 4. Run the full verdict path
+### 3. Continue the canonical investigation
 
 If a live re-run may be needed, expose your own SerpApi key as `SERPAPI_KEY`. One option is a local `.env.local` file:
 
@@ -289,23 +468,51 @@ If a live re-run may be needed, expose your own SerpApi key as `SERPAPI_KEY`. On
 SERPAPI_KEY=your_key_here
 ```
 
-Then:
+Then run the handoff printed by Intake:
 
 ```bash
-node --env-file=.env.local scripts/verdict.mjs "Google Shopping is returning duplicate results across pages"
+node --env-file=.env.local scripts/verdict.mjs \
+  --investigation 'data/investigations/<id>.json'
 ```
+
+Timeline v1 is single-pass. `verdict.mjs --investigation` requires an artifact with exactly one completed `guided_intake` step and no downstream Stage 1 steps. Running Verdict again against an artifact that already contains downstream steps fails before appending anything. Start a new investigation instead of rewriting or duplicating an existing Timeline.
 
 The repository ignores `.env.local`. Never commit API keys.
 
-Without a key, matching and repository-state interpretation still run. A live request can also be served from a usable fixture or cache. An uncached request that needs a key fails safely rather than silently inventing a result.
+Without a key, matching and repository-state interpretation still run. A re-run can also be served from a usable fixture or cache. An uncached request that needs a key fails safely rather than silently inventing a result.
 
-### 5. Compare a customer Playground search with the reported search
+For a deliberate no-credit investigation:
+
+```bash
+env -u SERPAPI_KEY node scripts/verdict.mjs \
+  --investigation 'data/investigations/<id>.json'
+```
+
+### 4. Inspect matcher candidates directly
+
+```bash
+node scripts/match.mjs "Google Shopping is returning duplicate results across pages"
+```
+
+### 5. Use direct Verdict mode for diagnostics
+
+The original direct-query Verdict entry point remains available for manual diagnostics:
+
+```bash
+node scripts/verdict.mjs "Google Shopping is returning duplicate results across pages"
+```
+
+The investigation artifact flow is the canonical workflow when replayable provenance is required.
+
+### 6. Run Re-run directly for manual diagnostics
 
 ```bash
 node --env-file=.env.local scripts/rerun.mjs \
   "Google Shopping is returning duplicate results across pages" \
   --link "https://serpapi.com/playground?..."
 ```
+
+Standalone Re-run remains useful for manual and debugging work, but the canonical Stage 1 workflow passes customer request evidence through the investigation artifact instead.
 
 ## Repository layout
 
@@ -318,12 +525,14 @@ SupportLoop/
 │   ├── fetch-issues.mjs
 │   ├── inspect-corpus.mjs
 │   ├── intake.mjs
+│   ├── investigation.mjs
 │   ├── match.mjs
 │   ├── rerun.mjs
 │   └── verdict.mjs
 └── data/                            # generated locally and gitignored
     ├── issues.json
     ├── prefixes.txt
+    ├── investigations/
     ├── cache/
     └── budget.json
 ```
@@ -342,8 +551,9 @@ It does not:
 - call one successful re-run proof that a bug is reproduced;
 - hide conflicting repository labels;
 - compare one cached response against itself and call it corroboration;
-- reuse API keys found in public issue links;
+- persist or reuse API keys found in Playground links;
 - ask customers for evidence that has no live consumer;
+- turn a skipped Timeline step into an implied conclusion;
 - autonomously send customer replies.
 
 The CLI footer states the governing boundary directly:
@@ -356,13 +566,12 @@ These are known boundaries of the current build, not hidden assumptions:
 
 - **Open-issue corpus:** automated retrieval currently excludes closed issues.
 - **Single-engine query detection:** a description naming multiple engines resolves to one detected engine.
+- **Free-text engine detection:** engine-like phrases in ordinary title text can sometimes be resolved instead of the explicit first prefix. This is known matcher technical debt and is separate from Investigation Timeline work.
 - **Multi-prefix issue titles:** engine extraction is based on the first bracketed title prefix, so issues carrying more than one engine prefix can be harder to match reliably.
-- **Structured investigation context:** Intake currently carries some supplied evidence through the query text. A dedicated `InvestigationContext` must land before Response Body becomes live evidence.
 - **Playground selection:** the issue re-run uses the first Playground link deterministically and reports when more than one exists.
-- **Evidence relevance for runnable links:** the current re-run layer establishes technical runnability and shows what a reported search returned, but it does not yet classify whether that execution is direct reproduction evidence, relevant baseline evidence, or executable context that does not materially answer the investigation question. That distinction should be represented in the structured investigation model and Timeline rather than inferred from issue type.
+- **Evidence relevance for runnable links:** the current re-run layer establishes technical runnability and shows what a reported search returned, but it does not yet classify whether that execution is direct reproduction evidence, relevant baseline evidence, or executable context that does not materially answer the investigation question. This distinction should become structured investigation evidence rather than being inferred from issue type.
 - **`type: improvement` re-runs:** settled. Issue type does not gate Live Re-run eligibility. Improvement issues receive no special exclusion and no special execution path.
-- **No Investigation Timeline yet:** the CLI prints evidence blocks, but a replayable timeline artifact has not been implemented.
-- **No formal automated test runner yet:** changes are currently defended with syntax checks, controlled imports, corpus audits, fixtures, and targeted regression runs.
+- **No formal automated test runner yet:** changes are currently defended with syntax checks, controlled imports, corpus audits, fixtures, targeted regression runs, artifact invariants, and no-credit investigation runs.
 
 ## Planned, not yet implemented
 
@@ -377,7 +586,6 @@ The following remain in SupportLoop's product scope but should not be mistaken f
 - Code Review for pasted SDK snippets
 - Investigation Summary
 - Suggested Customer Reply
-- Investigation Timeline
 - Cost Estimator
 
 Deferred beyond the first release:
@@ -387,7 +595,7 @@ Deferred beyond the first release:
 - Learning Center
 - Playground Builder
 
-The next near-term architectural step is to make the investigation replayable through a first-class Investigation Timeline. A structured `InvestigationContext` must land before Response Body becomes live evidence.
+The next near-term architectural step is to classify the relevance of executable Playground evidence inside the investigation itself: direct reproduction evidence, relevant baseline evidence, or executable context that does not materially answer the investigation question. Response Body should remain locked until Root Cause Explorer has a live consumer for it.
 
 ---
 

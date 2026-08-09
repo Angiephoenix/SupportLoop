@@ -21,13 +21,19 @@
 //   node scripts/intake.mjs "the customer's description"
 //   node scripts/intake.mjs "description" --dry     (report, ask nothing)
 
-import { readFile } from 'node:fs/promises';
 import { createInterface } from 'node:readline/promises';
 import { stdin as input, stdout as output } from 'node:process';
 import { pathToFileURL } from 'node:url';
 
 import { loadKnownEngines, detectEngineInQuery } from './match.mjs';
 import { extractPlaygroundLinks } from './rerun.mjs';
+import {
+  createInvestigation,
+  appendTimelineStep,
+  saveInvestigation,
+  displayPath,
+  sanitizeSensitiveText,
+} from './investigation.mjs';
 
 // ---- The evidence contract -------------------------------------------------
 // Five categories, frozen. Their wording is free to change. What is not free to
@@ -82,23 +88,49 @@ export const EVIDENCE_CATEGORIES = [
 export const ASK_ORDER = ['engine', 'request'];
 
 // ---- Evidence state -------------------------------------------------
-// Every entry records what happened and why: detected, supplied, skipped with
-// a reason, or not requested with a reason. Never a decorative tick.
+// Every entry records what happened and why: detected, supplied, skipped,
+// invalid, or not requested with a reason. Never a decorative tick.
 export const STATUS_DETECTED = 'detected';
 export const STATUS_SUPPLIED = 'supplied';
 export const STATUS_SKIPPED = 'skipped';
+export const STATUS_INVALID = 'invalid';
 export const STATUS_NOT_REQUESTED = 'not requested';
 
+// The matcher consumes the customer's problem description, not structured
+// request evidence. Playground URLs are removed from the lexical matcher input
+// and remain available separately for Live re-run and request comparison.
+export function buildMatcherQueryText(text) {
+  let query = text || '';
+  const links = extractPlaygroundLinks(query);
+
+  for (const link of links) {
+    query = query.split(link).join(' ');
+  }
+
+  return query.replace(/\s+/g, ' ').trim();
+}
+
 export function createEvidenceState(text) {
+  const customerDescription = sanitizeSensitiveText(text || '');
+
   return {
-    text: text || '',
+    customerDescription,
+    // The lexical matcher input is derived from the customer's words with
+    // structured request evidence removed. Engine evidence is carried
+    // separately and never appended to this text.
+    matcherQueryText: buildMatcherQueryText(customerDescription),
     engine: null,
     playgroundLink: null,
     entries: EVIDENCE_CATEGORIES.map((c) => ({
       id: c.id,
       label: c.label,
       status: c.live ? null : STATUS_NOT_REQUESTED,
+      value: null,
+      source: c.live ? null : 'evidence_contract',
+      rawValue: null,
+      reason: c.live ? null : c.unlock,
       detail: c.live ? null : c.unlock,
+      metadata: {},
     })),
   };
 }
@@ -113,19 +145,29 @@ function entryFor(state, id) {
 // than reimplemented, so intake and the matcher can never disagree about what
 // engine a description names.
 export function detectEvidence(state, knownEngines) {
-  const engine = detectEngineInQuery(state.text, knownEngines);
+  const engine = detectEngineInQuery(state.customerDescription, knownEngines);
   if (engine) {
     state.engine = engine;
     const e = entryFor(state, 'engine');
     e.status = STATUS_DETECTED;
+    e.value = engine;
+    e.source = 'customer_description';
+    e.reason = 'engine detected in the customer description';
     e.detail = `"${engine}" read from the description`;
   }
 
-  const links = extractPlaygroundLinks(state.text);
+  const links = extractPlaygroundLinks(state.customerDescription);
   if (links.length > 0) {
     state.playgroundLink = links[0];
     const e = entryFor(state, 'request');
     e.status = STATUS_DETECTED;
+    e.value = links[0];
+    e.source = 'customer_description';
+    e.reason = 'playground link detected in the customer description';
+    e.metadata = {
+      detectedCount: links.length,
+      selectedIndex: 0,
+    };
     e.detail =
       links.length > 1
         ? `${links.length} playground links in the description, the first will be used`
@@ -159,7 +201,10 @@ export function applyAnswer(state, id, answer, knownEngines) {
 
   if (!trimmed || trimmed.toLowerCase() === 'skip') {
     entry.status = STATUS_SKIPPED;
-    entry.detail = 'skipped by the user';
+    entry.source = 'guided_intake';
+    entry.rawValue = trimmed || null;
+    entry.reason = 'skipped by the user';
+    entry.detail = entry.reason;
     return state;
   }
 
@@ -167,31 +212,56 @@ export function applyAnswer(state, id, answer, knownEngines) {
     const detected = detectEngineInQuery(trimmed, knownEngines);
     if (detected) {
       state.engine = detected;
-      state.text = `${state.text} ${trimmed}`.trim();
       entry.status = STATUS_SUPPLIED;
+      entry.value = detected;
+      entry.source = 'guided_intake';
+      entry.rawValue = trimmed;
+      entry.reason = 'engine supplied by the user and recognized';
       entry.detail = `"${detected}" supplied by the user`;
     } else {
-      entry.status = STATUS_SKIPPED;
-      entry.detail = `"${trimmed}" did not match any known engine prefix, so it was not used`;
+      entry.status = STATUS_INVALID;
+      entry.source = 'guided_intake';
+      entry.rawValue = trimmed;
+      entry.reason =
+        'supplied value did not match any known engine prefix';
+      entry.detail =
+        `"${trimmed}" did not match any known engine prefix, so it was not used`;
     }
     return state;
   }
 
   if (id === 'request') {
-    const links = extractPlaygroundLinks(trimmed);
+    const safeTrimmed = sanitizeSensitiveText(trimmed);
+    const links = extractPlaygroundLinks(safeTrimmed);
     if (links.length > 0) {
       state.playgroundLink = links[0];
       entry.status = STATUS_SUPPLIED;
-      entry.detail = 'playground link supplied by the user';
+      entry.value = links[0];
+      entry.source = 'guided_intake';
+      entry.rawValue = safeTrimmed;
+      entry.reason = 'playground link supplied by the user';
+      entry.metadata = {
+        detectedCount: links.length,
+        selectedIndex: 0,
+      };
+      entry.detail = entry.reason;
     } else {
-      entry.status = STATUS_SKIPPED;
-      entry.detail = 'the text supplied was not a serpapi.com/playground link, so it was not used';
+      entry.status = STATUS_INVALID;
+      entry.source = 'guided_intake';
+      entry.rawValue = safeTrimmed;
+      entry.reason =
+        'supplied text was not a serpapi.com/playground link';
+      entry.detail =
+        'the text supplied was not a serpapi.com/playground link, so it was not used';
     }
     return state;
   }
 
-  entry.status = STATUS_SKIPPED;
-  entry.detail = 'no handler for this category';
+  entry.status = STATUS_INVALID;
+  entry.source = 'guided_intake';
+  entry.rawValue = trimmed;
+  entry.reason = 'no handler for this category';
+  entry.detail = entry.reason;
   return state;
 }
 
@@ -218,16 +288,45 @@ export function shellQuote(value) {
   return `'${s.replace(/'/g, "'\\''")}'`;
 }
 
-function printHandoff(state) {
+function evidenceSnapshot(state, ids = EVIDENCE_CATEGORIES.map((c) => c.id)) {
+  return Object.fromEntries(
+    ids.map((id) => {
+      const entry = entryFor(state, id);
+      const category = EVIDENCE_CATEGORIES.find((c) => c.id === id);
+
+      return [
+        id,
+        {
+          label: entry.label,
+          live: category.live,
+          status: entry.status,
+          value: entry.value,
+          source: entry.source,
+          rawValue: entry.rawValue,
+          reason: entry.reason,
+          metadata: entry.metadata,
+          consumers: [...category.consumers],
+        },
+      ];
+    })
+  );
+}
+
+function investigationContext(state) {
+  return {
+    customerDescription: state.customerDescription,
+    matcherQueryText: state.matcherQueryText,
+    // Only evidence with a live consumer belongs in the current structured
+    // context. Locked future categories remain recorded in the Intake step.
+    evidence: evidenceSnapshot(state, ASK_ORDER),
+  };
+}
+
+function printHandoff(investigationPath) {
   console.log('\n=== 0b. READY TO INVESTIGATE ===\n');
-  const query = state.text.replace(/\s+/g, ' ').trim();
-  console.log(`node scripts/verdict.mjs ${shellQuote(query)}`);
-  if (state.playgroundLink) {
-    console.log('\nand for the customer search comparison:\n');
-    console.log(
-      `node scripts/rerun.mjs ${shellQuote(query)} --link ${shellQuote(state.playgroundLink)}`
-    );
-  }
+  console.log(
+    `node scripts/verdict.mjs --investigation ${shellQuote(displayPath(investigationPath))}`
+  );
 }
 
 // ---- Main -------------------------------------------------
@@ -241,10 +340,11 @@ async function main() {
     process.exit(1);
   }
 
+  const intakeStartedAt = new Date().toISOString();
   const knownEngines = await loadKnownEngines();
   const state = detectEvidence(createEvidenceState(text), knownEngines);
 
-  console.log(`Customer says: "${text}"`);
+  console.log(`Customer says: "${state.customerDescription}"`);
 
   if (dry) {
     const q = nextQuestion(state);
@@ -254,6 +354,15 @@ async function main() {
     return;
   }
 
+  // Create and persist the investigation before interactive collection so the
+  // artifact exists from the beginning of Guided Intake rather than appearing
+  // only after the step has finished.
+  const { artifact, filePath } = createInvestigation({
+    context: investigationContext(state),
+    now: intakeStartedAt,
+  });
+  await saveInvestigation(filePath, artifact, { now: intakeStartedAt });
+
   const rl = createInterface({ input, output });
   try {
     let q = nextQuestion(state);
@@ -262,6 +371,8 @@ async function main() {
       console.log(`  why I am asking: ${q.why}`);
       const answer = await rl.question('  (type your answer, or "skip") > ');
       applyAnswer(state, q.id, answer, knownEngines);
+      artifact.context = investigationContext(state);
+      await saveInvestigation(filePath, artifact);
       q = nextQuestion(state);
     }
   } finally {
@@ -269,7 +380,36 @@ async function main() {
   }
 
   printEvidencePanel(state);
-  printHandoff(state);
+
+  artifact.context = investigationContext(state);
+  const intakeCompletedAt = new Date().toISOString();
+  appendTimelineStep(artifact, {
+    id: 'guided_intake',
+    status: 'completed',
+    reason:
+      'Guided Intake completed after every live evidence category was detected, supplied, invalid, or explicitly skipped',
+    startedAt: intakeStartedAt,
+    completedAt: intakeCompletedAt,
+    inputs: {
+      customerDescription: state.customerDescription,
+    },
+    provenance: {
+      component: 'scripts/intake.mjs',
+      askOrder: [...ASK_ORDER],
+    },
+    result: {
+      matcherQueryText: state.matcherQueryText,
+      structuredEngine: state.engine,
+      evidenceCollection: evidenceSnapshot(state),
+    },
+  });
+
+  await saveInvestigation(filePath, artifact, {
+    now: intakeCompletedAt,
+  });
+
+  console.log(`\nInvestigation artifact: ${displayPath(filePath)}`);
+  printHandoff(filePath);
 }
 
 const isMainModule =

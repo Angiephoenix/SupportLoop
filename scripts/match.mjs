@@ -290,12 +290,21 @@ export function engineMultiplier(docEngine, queryEngine) {
   return ENGINE_MISMATCH_PENALTY;
 }
 
-export function search(idx, queryText, knownEngines) {
+export function search(
+  idx,
+  queryText,
+  knownEngines,
+  { queryEngineOverride = undefined } = {}
+) {
   const filteredTerms = tokenizeFiltered(queryText);
   const uniqueFiltered = [...new Set(filteredTerms)];
   const { expandedTerms, expansions } = expandSynonyms(uniqueFiltered);
 
-  const queryEngine = detectEngineInQuery(queryText, knownEngines);
+  const detectedQueryEngine = detectEngineInQuery(queryText, knownEngines);
+  const queryEngine =
+    queryEngineOverride === undefined
+      ? detectedQueryEngine
+      : queryEngineOverride;
 
   // Build one evidence-filtered candidate pool, then expose two views of it:
   //   preMultiplierResults -> raw BM25 order, used by confidence Signal 4
@@ -336,6 +345,7 @@ export function search(idx, queryText, knownEngines) {
     queryTerms: expandedTerms,
     expansions,
     queryEngine,
+    detectedQueryEngine,
   };
 }
 

@@ -15,7 +15,25 @@ import {
   daysBetween,
   DATA_PATH,
 } from './match.mjs';
-import { rerunForIssue, printRerun } from './rerun.mjs';
+import {
+  rerunForIssue,
+  rerunCustomerLink,
+  compareParams,
+  compareResultShapes,
+  printRerun,
+  printCustomerRerun,
+  STATE_RERAN,
+  STATE_NO_SEARCH,
+  STATE_NOT_REPRODUCIBLE,
+  STATE_FAILED,
+} from './rerun.mjs';
+import {
+  loadInvestigation,
+  recordTimelineStep,
+  buildFileProvenance,
+  printTimelineView,
+  displayPath,
+} from './investigation.mjs';
 
 // ---- Repository-state model -------------------------------------------------------
 //
@@ -438,7 +456,7 @@ function formatFamily(values) {
   if (values.length === 0) return 'not indicated';
 
   return values
-    .map((value) => `${value} — ${STATUS_DESCRIPTIONS[value]}`)
+    .map((value) => `${value} - ${STATUS_DESCRIPTIONS[value]}`)
     .join('; ');
 }
 
@@ -500,53 +518,224 @@ function printConfidence(signals) {
   console.log(`Tier: ${confidenceTier(matched)}`);
 }
 
-function printNextBestAction(
+function buildNextBestActions(
   verdict,
   verificationNote,
   stateVerificationNote,
   repositoryState
 ) {
-  console.log('\n=== 5. NEXT BEST ACTION ===\n');
+  const actions = [];
 
   if (stateVerificationNote) {
-    console.log('- Reconcile the repository state labels before making a customer-facing commitment');
+    actions.push(
+      'Reconcile the repository state labels before making a customer-facing commitment'
+    );
   }
 
   if (verificationNote) {
-    console.log('- Verify the current repository activity before making a time-sensitive claim, see Repository Activity above');
+    actions.push(
+      'Verify the current repository activity before making a time-sensitive claim, see Repository Activity above'
+    );
   }
 
   const usersAlreadyNotified =
     repositoryState.communication.includes('users notified');
 
   if (usersAlreadyNotified) {
-    console.log('- Review what was previously communicated to users before sending a new reply');
+    actions.push(
+      'Review what was previously communicated to users before sending a new reply'
+    );
   }
 
   const items = NEXT_BEST_ACTION[verdict];
-  if (!items) {
-    console.log('(no checklist defined for this verdict)');
-    return;
-  }
+  if (!items) return actions;
 
   for (const item of items) {
     if (
       usersAlreadyNotified &&
-      item === 'Log the customer against the issue for notification if your workflow supports it'
+      item ===
+        'Log the customer against the issue for notification if your workflow supports it'
     ) {
       continue;
     }
 
-    console.log(`- ${item}`);
+    actions.push(item);
+  }
+
+  return actions;
+}
+
+function printNextBestAction(actions) {
+  console.log('\n=== 5. NEXT BEST ACTION ===\n');
+
+  if (!actions.length) {
+    console.log('(no checklist defined for this verdict)');
+    return;
+  }
+
+  for (const action of actions) {
+    console.log(`- ${action}`);
   }
 }
 
-function printCommunicationStrategy(verdict, repositoryState) {
-  console.log('\n=== 6. CUSTOMER COMMUNICATION STRATEGY ===\n');
-  console.log(CUSTOMER_COMMUNICATION_STRATEGY[verdict] ?? '(no guidance defined for this verdict)');
+function buildCommunicationStrategy(verdict, repositoryState) {
+  const guidance =
+    CUSTOMER_COMMUNICATION_STRATEGY[verdict] ??
+    '(no guidance defined for this verdict)';
 
-  if (repositoryState.communication.includes('users notified')) {
-    console.log('The repository also indicates users were notified about the change. Review that communication before replying so you do not contradict or duplicate it.');
+  const usersNotifiedNote =
+    repositoryState.communication.includes('users notified')
+      ? 'The repository also indicates users were notified about the change. Review that communication before replying so you do not contradict or duplicate it.'
+      : null;
+
+  return { guidance, usersNotifiedNote };
+}
+
+function printCommunicationStrategy(strategy) {
+  console.log('\n=== 6. CUSTOMER COMMUNICATION STRATEGY ===\n');
+  console.log(strategy.guidance);
+
+  if (strategy.usersNotifiedNote) {
+    console.log(strategy.usersNotifiedNote);
+  }
+}
+
+function parseArgs(argv) {
+  const args = [...argv];
+  let investigationPath = null;
+
+  const idx = args.indexOf('--investigation');
+  if (idx !== -1) {
+    investigationPath = args[idx + 1] || null;
+    args.splice(idx, investigationPath ? 2 : 1);
+  }
+
+  return {
+    queryText: args.join(' ').trim(),
+    investigationPath,
+  };
+}
+
+function assertInvestigationReadyForVerdict(artifact) {
+  const timeline = artifact?.timeline;
+
+  if (
+    !Array.isArray(timeline) ||
+    timeline.length === 0 ||
+    timeline[0]?.id !== 'guided_intake' ||
+    timeline[0]?.status !== 'completed'
+  ) {
+    throw new Error(
+      'investigation must contain one completed guided_intake step before Verdict can run'
+    );
+  }
+
+  if (timeline.length > 1) {
+    const downstreamIds = timeline
+      .slice(1)
+      .map((step) => step.id)
+      .filter(Boolean);
+
+    throw new Error(
+      `investigation already contains downstream Timeline steps: ${downstreamIds.join(', ') || '(unknown)'}. Start a new investigation instead of rerunning Verdict on the same artifact`
+    );
+  }
+}
+
+function serializeMatchResult(row, rank) {
+  return {
+    rank,
+    issue: {
+      number: row.doc.issue.number,
+      title: row.doc.issue.title,
+      url: row.doc.issue.html_url,
+      engine: row.doc.engine,
+    },
+    rawScore: row.rawScore,
+    multiplier: row.multiplier,
+    finalScore: row.finalScore,
+    termContributions: row.termContributions.map((term) => ({
+      term: term.term,
+      contribution: term.contribution,
+    })),
+  };
+}
+
+function rerunTimelineStatus(outcome) {
+  if (
+    outcome.state === STATE_RERAN ||
+    outcome.state === STATE_NO_SEARCH ||
+    outcome.state === STATE_NOT_REPRODUCIBLE
+  ) {
+    return 'completed';
+  }
+  if (outcome.state === STATE_FAILED) return 'failed';
+  return 'failed';
+}
+
+function rerunTimelineReason(outcome, subject) {
+  if (outcome.state === STATE_RERAN) {
+    return `${subject} search evidence was available from ${outcome.servedFrom ?? 'the re-run path'}`;
+  }
+
+  return outcome.reason || `${subject} search did not complete`;
+}
+
+
+function rerunTimelineResult(outcome, { responseReference = null } = {}) {
+  if (!responseReference) return outcome;
+
+  const { result, ...withoutStoredResponse } = outcome;
+  return {
+    ...withoutStoredResponse,
+    storedResponseReference: {
+      stepId: responseReference.stepId,
+      cacheKey: responseReference.cacheKey,
+      note:
+        'This path resolved to the same stored response already preserved by the referenced Timeline step',
+    },
+  };
+}
+
+function confidenceResult(signals) {
+  const matched = signals.filter((signal) => signal.passed).length;
+  return {
+    signals,
+    matched,
+    total: signals.length,
+    tier: confidenceTier(matched),
+  };
+}
+
+async function recordStep(
+  investigationState,
+  step
+) {
+  if (!investigationState) return null;
+
+  return recordTimelineStep(
+    investigationState.filePath,
+    investigationState.artifact,
+    step
+  );
+}
+
+async function recordSkippedSteps(
+  investigationState,
+  ids,
+  reason
+) {
+  if (!investigationState) return;
+
+  for (const id of ids) {
+    await recordStep(investigationState, {
+      id,
+      status: 'skipped',
+      reason,
+      inputs: {},
+      provenance: {},
+      result: null,
+    });
   }
 }
 
@@ -564,28 +753,143 @@ async function printFooter() {
 // ---- Main -------------------------------------------------------
 
 async function main() {
-  const queryText = process.argv.slice(2).join(' ').trim();
+  const parsedArgs = parseArgs(process.argv.slice(2));
+
+  let investigationState = null;
+  let queryText = parsedArgs.queryText;
+  let customerDescription = queryText;
+  let customerLink = null;
+
+  if (parsedArgs.investigationPath) {
+    const loaded = await loadInvestigation(parsedArgs.investigationPath);
+    assertInvestigationReadyForVerdict(loaded.artifact);
+    investigationState = loaded;
+
+    customerDescription =
+      loaded.artifact.context.customerDescription || '';
+    queryText =
+      loaded.artifact.context.matcherQueryText ||
+      customerDescription;
+    customerLink =
+      loaded.artifact.context.evidence?.request?.value || null;
+  }
 
   if (!queryText) {
-    console.error('Usage: node scripts/verdict.mjs "customer complaint text"');
+    console.error(
+      'Usage: node scripts/verdict.mjs "customer complaint text" OR node scripts/verdict.mjs --investigation "data/investigations/<id>.json"'
+    );
     process.exit(1);
   }
 
+  const matchingStartedAt = new Date().toISOString();
   const raw = await readFile(DATA_PATH, 'utf8');
   const issues = JSON.parse(raw);
+  const corpusProvenance = investigationState
+    ? await buildFileProvenance(DATA_PATH, raw, {
+        issueCount: issues.length,
+      })
+    : null;
 
   const idx = buildIndex(issues);
   const knownEngines = await loadKnownEngines();
-  const { results, preMultiplierResults, queryEngine } = search(
+  const structuredEngine =
+    investigationState?.artifact.context.evidence?.engine?.value ?? null;
+
+  const {
+    results,
+    preMultiplierResults,
+    queryTerms,
+    expansions,
+    queryEngine,
+    detectedQueryEngine,
+  } = search(
     idx,
     queryText,
-    knownEngines
+    knownEngines,
+    investigationState && structuredEngine
+      ? { queryEngineOverride: structuredEngine }
+      : undefined
   );
 
   console.log(`Query: "${queryText}"\n`);
+  if (investigationState) {
+    console.log(
+      `Investigation: ${displayPath(investigationState.filePath)}\n`
+    );
+  }
+
+  await recordStep(investigationState, {
+    id: 'issue_matching',
+    status: 'completed',
+    reason:
+      results.length > 0
+        ? 'Matcher ranked repository issue candidates above the evidence floor'
+        : 'Matcher returned no repository issue candidates above the evidence floor',
+    startedAt: matchingStartedAt,
+    completedAt: new Date().toISOString(),
+    inputs: {
+      customerDescription,
+      matcherQueryText: queryText,
+      structuredEngine,
+      effectiveQueryEngine: queryEngine,
+      queryEngineSource:
+        investigationState && structuredEngine
+          ? investigationState.artifact.context.evidence.engine.source
+          : 'matcher_detection',
+      detectedQueryEngine,
+      queryTerms,
+      synonymExpansions: expansions,
+    },
+    provenance: {
+      component: 'scripts/match.mjs',
+      corpus: corpusProvenance,
+    },
+    result: {
+      selectedIssue:
+        results.length > 0
+          ? {
+              number: results[0].doc.issue.number,
+              title: results[0].doc.issue.title,
+              url: results[0].doc.issue.html_url,
+              engine: results[0].doc.engine,
+            }
+          : null,
+      productionRanking: results.map((row, index) =>
+        serializeMatchResult(row, index + 1)
+      ),
+      preMultiplierRanking: preMultiplierResults.map((row, index) =>
+        serializeMatchResult(row, index + 1)
+      ),
+    },
+  });
 
   if (results.length === 0) {
-    console.log('No issues matched this query above the evidence floor. No verdict to produce.');
+    console.log(
+      'No issues matched this query above the evidence floor. No verdict to produce.'
+    );
+
+    await recordSkippedSteps(
+      investigationState,
+      [
+        'repository_state',
+        'match_confidence',
+        'reported_search_rerun',
+        'customer_search_rerun',
+        'request_comparison',
+        'response_shape_comparison',
+        'next_best_action',
+        'customer_communication_strategy',
+      ],
+      'No issue matched above the evidence floor'
+    );
+
+    if (investigationState) {
+      printTimelineView(investigationState.artifact, {
+        filePath: investigationState.filePath,
+      });
+    }
+
+    await printFooter();
     return;
   }
 
@@ -595,40 +899,407 @@ async function main() {
 
   printTopMatch(issue, now);
 
+  const repositoryStartedAt = new Date().toISOString();
   const repositoryState = resolveRepositoryState(issue);
   const verdict = resolveVerdict(repositoryState);
-  const stateVerificationNote = printVerdict(verdict, repositoryState);
-
-  const { verificationNote } = printRepositoryActivity(
-    issue,
-    repositoryState,
-    now
+  const stateVerificationNote = printVerdict(
+    verdict,
+    repositoryState
   );
 
-  printConfidence(
-    computeConfidenceSignals({
-      results,
-      preMultiplierResults,
-      queryEngine,
-    })
-  );
+  const { state: activity, verificationNote } =
+    printRepositoryActivity(
+      issue,
+      repositoryState,
+      now
+    );
 
-  // Block 4 is printed by rerun.mjs, which owns both the four states and the
-  // reproducibility rules. Keeping that logic in one file means the state a
-  // verdict reports and the state the re-run acts on can never disagree.
-  const rerun = await rerunForIssue(issue, top.doc.engine, {
-    apiKey: process.env.SERPAPI_KEY,
-    now,
+  await recordStep(investigationState, {
+    id: 'repository_state',
+    status: 'completed',
+    reason:
+      'Repository labels and observed issue activity were interpreted without inferring engineering state beyond the recorded evidence',
+    startedAt: repositoryStartedAt,
+    completedAt: new Date().toISOString(),
+    inputs: {
+      issue: {
+        number: issue.number,
+        title: issue.title,
+        url: issue.html_url,
+        labels: [...(issue.labels || [])],
+        updatedAt: issue.updated_at,
+        comments: issue.comments,
+      },
+    },
+    provenance: {
+      component: 'scripts/verdict.mjs',
+      corpus: corpusProvenance,
+    },
+    result: {
+      verdict,
+      diagnosis: VERDICT_DIAGNOSIS[verdict] ?? null,
+      repositoryState: {
+        statuses: [...repositoryState.statuses],
+        priorities: [...repositoryState.priorities],
+        workflow: [...repositoryState.workflow],
+        outcomes: [...repositoryState.outcomes],
+        communication: [...repositoryState.communication],
+      },
+      stateVerificationNote,
+      activity: {
+        state: activity,
+        daysSinceUpdate: daysBetween(
+          issue.updated_at,
+          now
+        ),
+        comments: issue.comments,
+        verificationNote,
+      },
+    },
   });
+
+  const confidenceStartedAt = new Date().toISOString();
+  const confidenceSignals = computeConfidenceSignals({
+    results,
+    preMultiplierResults,
+    queryEngine,
+  });
+  const confidence = confidenceResult(confidenceSignals);
+  printConfidence(confidenceSignals);
+
+  await recordStep(investigationState, {
+    id: 'match_confidence',
+    status: 'completed',
+    reason:
+      'Confidence was evaluated from four deterministic signals using the production ranking and the pre-multiplier BM25 view',
+    startedAt: confidenceStartedAt,
+    completedAt: new Date().toISOString(),
+    inputs: {
+      queryEngine,
+      topIssue: {
+        number: issue.number,
+        engine: top.doc.engine,
+        finalScore: top.finalScore,
+      },
+      secondIssue:
+        results[1]
+          ? {
+              number: results[1].doc.issue.number,
+              engine: results[1].doc.engine,
+              finalScore: results[1].finalScore,
+            }
+          : null,
+      preMultiplierTopThree: preMultiplierResults
+        .slice(0, 3)
+        .map((row, index) =>
+          serializeMatchResult(row, index + 1)
+        ),
+    },
+    provenance: {
+      component: 'scripts/verdict.mjs',
+    },
+    result: confidence,
+  });
+
+  // Block 4 is still owned by rerun.mjs. The Timeline records its structured
+  // result but does not redefine the four Live Re-run machine states.
+  const reportedRerunStartedAt = new Date().toISOString();
+  const rerun = await rerunForIssue(
+    issue,
+    top.doc.engine,
+    {
+      apiKey: process.env.SERPAPI_KEY,
+      now,
+    }
+  );
   printRerun(rerun);
 
-  printNextBestAction(
+  await recordStep(investigationState, {
+    id: 'reported_search_rerun',
+    status: rerunTimelineStatus(rerun),
+    reason: rerunTimelineReason(
+      rerun,
+      'Reported'
+    ),
+    startedAt: reportedRerunStartedAt,
+    completedAt: new Date().toISOString(),
+    inputs: {
+      issueNumber: issue.number,
+      issueEngine: top.doc.engine,
+      reportedPlaygroundLink: rerun.link ?? null,
+    },
+    provenance: {
+      component: 'scripts/rerun.mjs',
+    },
+    result: rerun,
+  });
+
+  let customerOutcome = null;
+
+  if (customerLink) {
+    const customerStartedAt = new Date().toISOString();
+    customerOutcome = await rerunCustomerLink(
+      customerLink,
+      {
+        apiKey: process.env.SERPAPI_KEY,
+        now,
+      }
+    );
+
+    const sameStoredResponse =
+      customerOutcome.cacheKey &&
+      rerun.cacheKey &&
+      customerOutcome.cacheKey === rerun.cacheKey &&
+      customerOutcome.state === STATE_RERAN &&
+      rerun.state === STATE_RERAN;
+
+    await recordStep(investigationState, {
+      id: 'customer_search_rerun',
+      status: rerunTimelineStatus(customerOutcome),
+      reason: rerunTimelineReason(
+        customerOutcome,
+        'Customer'
+      ),
+      startedAt: customerStartedAt,
+      completedAt: new Date().toISOString(),
+      inputs: {
+        playgroundUrl: customerLink,
+      },
+      provenance: {
+        component: 'scripts/rerun.mjs',
+        evidenceSource:
+          investigationState?.artifact.context.evidence
+            ?.request?.source ?? null,
+      },
+      result: rerunTimelineResult(
+        customerOutcome,
+        sameStoredResponse
+          ? {
+              responseReference: {
+                stepId: 'reported_search_rerun',
+                cacheKey: rerun.cacheKey,
+              },
+            }
+          : undefined
+      ),
+    });
+
+    const comparisonStartedAt =
+      new Date().toISOString();
+
+    if (
+      customerOutcome.parsed &&
+      rerun.parsed
+    ) {
+      const requestComparison = compareParams(
+        customerOutcome.parsed.params,
+        rerun.parsed.params
+      );
+
+      await recordStep(investigationState, {
+        id: 'request_comparison',
+        status: 'completed',
+        reason:
+          'Customer and reported request parameters were compared deterministically',
+        startedAt: comparisonStartedAt,
+        completedAt: new Date().toISOString(),
+        inputs: {
+          customerParams:
+            customerOutcome.parsed.params,
+          reportedParams: rerun.parsed.params,
+        },
+        provenance: {
+          component: 'scripts/rerun.mjs',
+          comparison:
+            'compareParams(customer, reported)',
+        },
+        result: requestComparison,
+      });
+    } else {
+      await recordStep(investigationState, {
+        id: 'request_comparison',
+        status: 'skipped',
+        reason:
+          'Both searches must parse successfully before their parameters can be compared',
+        startedAt: comparisonStartedAt,
+        completedAt: new Date().toISOString(),
+        inputs: {
+          customerParsed:
+            Boolean(customerOutcome.parsed),
+          reportedParsed: Boolean(rerun.parsed),
+        },
+        provenance: {
+          component: 'scripts/rerun.mjs',
+        },
+        result: null,
+      });
+    }
+
+    const responseComparisonStartedAt =
+      new Date().toISOString();
+
+    if (
+      customerOutcome.state !== STATE_RERAN ||
+      rerun.state !== STATE_RERAN
+    ) {
+      await recordStep(investigationState, {
+        id: 'response_shape_comparison',
+        status: 'skipped',
+        reason:
+          'Both searches must have a re-run result before response shapes can be compared',
+        startedAt: responseComparisonStartedAt,
+        completedAt: new Date().toISOString(),
+        inputs: {
+          customerState: customerOutcome.state,
+          reportedState: rerun.state,
+        },
+        provenance: {
+          component: 'scripts/rerun.mjs',
+        },
+        result: null,
+      });
+    } else if (
+      customerOutcome.cacheKey &&
+      customerOutcome.cacheKey === rerun.cacheKey
+    ) {
+      await recordStep(investigationState, {
+        id: 'response_shape_comparison',
+        status: 'skipped',
+        reason:
+          'Both paths resolve to one search and one stored response, so comparing the response against itself would not be evidence',
+        startedAt: responseComparisonStartedAt,
+        completedAt: new Date().toISOString(),
+        inputs: {
+          customerCacheKey:
+            customerOutcome.cacheKey,
+          reportedCacheKey: rerun.cacheKey,
+        },
+        provenance: {
+          component: 'scripts/rerun.mjs',
+        },
+        result: null,
+      });
+    } else {
+      const responseComparison =
+        compareResultShapes(
+          customerOutcome.result,
+          rerun.result
+        );
+
+      await recordStep(investigationState, {
+        id: 'response_shape_comparison',
+        status: 'completed',
+        reason:
+          'Customer and reported response shapes were compared deterministically',
+        startedAt: responseComparisonStartedAt,
+        completedAt: new Date().toISOString(),
+        inputs: {
+          customerCacheKey:
+            customerOutcome.cacheKey ?? null,
+          reportedCacheKey: rerun.cacheKey ?? null,
+        },
+        provenance: {
+          component: 'scripts/rerun.mjs',
+          comparison:
+            'compareResultShapes(customer, reported)',
+        },
+        result: responseComparison,
+      });
+    }
+
+    printCustomerRerun(
+      customerOutcome,
+      rerun
+    );
+  } else {
+    const requestEvidence =
+      investigationState?.artifact.context.evidence
+        ?.request ?? null;
+    const customerSkipReason =
+      requestEvidence?.reason ||
+      'No customer Playground URL was supplied';
+
+    await recordSkippedSteps(
+      investigationState,
+      [
+        'customer_search_rerun',
+        'request_comparison',
+        'response_shape_comparison',
+      ],
+      customerSkipReason
+    );
+  }
+
+  const nextActionStartedAt = new Date().toISOString();
+  const actions = buildNextBestActions(
     verdict,
     verificationNote,
     stateVerificationNote,
     repositoryState
   );
-  printCommunicationStrategy(verdict, repositoryState);
+  printNextBestAction(actions);
+
+  await recordStep(investigationState, {
+    id: 'next_best_action',
+    status: 'completed',
+    reason:
+      'Next actions were selected from the repository verdict and verification notes',
+    startedAt: nextActionStartedAt,
+    completedAt: new Date().toISOString(),
+    inputs: {
+      verdict,
+      stateVerificationNote,
+      activityVerificationNote:
+        verificationNote,
+      usersNotified:
+        repositoryState.communication.includes(
+          'users notified'
+        ),
+    },
+    provenance: {
+      component: 'scripts/verdict.mjs',
+    },
+    result: {
+      actions,
+    },
+  });
+
+  const communicationStartedAt =
+    new Date().toISOString();
+  const strategy = buildCommunicationStrategy(
+    verdict,
+    repositoryState
+  );
+  printCommunicationStrategy(strategy);
+
+  await recordStep(investigationState, {
+    id: 'customer_communication_strategy',
+    status: 'completed',
+    reason:
+      'Customer communication guidance was derived from the repository verdict without adding unsupported commitments',
+    startedAt: communicationStartedAt,
+    completedAt: new Date().toISOString(),
+    inputs: {
+      verdict,
+      usersNotified:
+        repositoryState.communication.includes(
+          'users notified'
+        ),
+    },
+    provenance: {
+      component: 'scripts/verdict.mjs',
+    },
+    result: strategy,
+  });
+
+  if (investigationState) {
+    printTimelineView(
+      investigationState.artifact,
+      {
+        filePath: investigationState.filePath,
+      }
+    );
+  }
 
   await printFooter();
 }
