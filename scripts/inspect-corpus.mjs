@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // scripts/inspect-corpus.mjs
 // Reads data/issues.json and prints a corpus-completeness / staleness report.
+// Time-relative calculations share one explicit report timestamp.
 // The only file this script writes is data/prefixes.txt.
 
 import { readFile, writeFile } from 'node:fs/promises';
@@ -13,10 +14,13 @@ const TYPE_LABELS = ['type: bug', 'type: feature', 'type: improvement'];
 const STATUS_NAMES = [
   'freezer',
   'queued',
-  'triage',
   'prioritized',
-  'wip',
   'urgent',
+  'doom',
+  'triage',
+  'wip',
+  'completed',
+  'wontfix',
   'users notified',
 ];
 
@@ -74,6 +78,14 @@ function daysBetween(fromDateStr, toDate) {
   const from = new Date(fromDateStr);
   const ms = toDate.getTime() - from.getTime();
   return ms / (1000 * 60 * 60 * 24);
+}
+
+function printReportMetadata(asOf) {
+  console.log('=== REPORT METADATA ===\n');
+  console.log('Source: data/issues.json');
+  console.log('Scope: open-issue snapshot as produced by scripts/fetch-issues.mjs');
+  console.log(`Generated at (UTC): ${asOf.toISOString()}`);
+  console.log('Age and staleness calculations use this single timestamp.\n');
 }
 
 function printEvidenceCompleteness(issues) {
@@ -169,10 +181,8 @@ function printUnprefixedTitles(issues) {
   });
 }
 
-function printStatusAndAge(issues) {
+function printStatusAndAge(issues, asOf) {
   console.log('\n=== 4. STATUS AND AGE ===\n');
-
-  const now = new Date();
 
   for (const name of STATUS_NAMES) {
     const matching = issues.filter((issue) => matchesStatus(issue.labels, name));
@@ -183,8 +193,8 @@ function printStatusAndAge(issues) {
       continue;
     }
 
-    const ages = matching.map((issue) => daysBetween(issue.created_at, now));
-    const updatedAges = matching.map((issue) => daysBetween(issue.updated_at, now));
+    const ages = matching.map((issue) => daysBetween(issue.created_at, asOf));
+    const updatedAges = matching.map((issue) => daysBetween(issue.updated_at, asOf));
     const zeroComments = matching.filter((issue) => issue.comments === 0).length;
 
     console.log(`${name}:`);
@@ -195,11 +205,10 @@ function printStatusAndAge(issues) {
   }
 }
 
-function printStaleness(issues) {
+function printStaleness(issues, asOf) {
   console.log('\n=== 5. STALENESS ===\n');
 
-  const now = new Date();
-  const stale = issues.filter((issue) => daysBetween(issue.updated_at, now) > 365);
+  const stale = issues.filter((issue) => daysBetween(issue.updated_at, asOf) > 365);
   const staleBugs = stale.filter((issue) =>
     (issue.labels || []).some((l) => l.trim().toLowerCase() === 'type: bug')
   );
@@ -209,13 +218,15 @@ function printStaleness(issues) {
 }
 
 async function main() {
+  const asOf = new Date();
   const issues = await loadIssues();
 
+  printReportMetadata(asOf);
   printEvidenceCompleteness(issues);
   await writePrefixList(issues);
   printUnprefixedTitles(issues);
-  printStatusAndAge(issues);
-  printStaleness(issues);
+  printStatusAndAge(issues, asOf);
+  printStaleness(issues, asOf);
 }
 
 main().catch((err) => {
