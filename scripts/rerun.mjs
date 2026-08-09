@@ -296,7 +296,7 @@ async function spendOne(now) {
 }
 
 // ---- Reproducibility -------------------------------------------------------
-// Exported so verdict.mjs can import this rather than keeping its own copy.
+// Exported for direct audit/testing; rerunForIssue below is the runtime consumer.
 //
 // The block is called LIVE RE-RUN and the question it answers is whether there
 // is a search to run. Both conditions below are about genuine impossibility:
@@ -307,8 +307,7 @@ async function spendOne(now) {
 // classification metadata rather than on runnable evidence. A label is somebody's
 // filing decision. Whether the body carries an executable search is observable.
 //
-// Measured before the change, with scripts/count-reproducible.mjs against the
-// 943-issue corpus:
+// Measured before the change against the 943-issue corpus:
 //   259 issues changed state. 155 became eligible for a rerun, 104 moved to
 //   no_search because they carry no playground link.
 //   Of the 155, 151 (97.4%) carry a first link with parameters beyond engine.
@@ -318,9 +317,8 @@ async function spendOne(now) {
 //   removed.
 //
 // The issue argument is retained in the signature although it is now unused.
-// verdict.mjs calls this with both arguments, and the parameter is the natural
-// place for any future condition that reads the issue body rather than its
-// prefix.
+// rerunForIssue passes both arguments, and the parameter is the natural place
+// for any future condition that reads the issue body rather than its prefix.
 export function notReproducibleReason(issue, docEngine) {
   if (docEngine === null) {
     return 'issue has no engine prefix';
