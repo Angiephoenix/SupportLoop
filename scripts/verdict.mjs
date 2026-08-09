@@ -548,9 +548,9 @@ async function printFooter() {
   console.log('\n---');
   try {
     const st = await stat(DATA_PATH);
-    console.log(`Corpus pulled: ${st.mtime.toString()}`);
+    console.log(`Corpus file modified: ${st.mtime.toString()}`);
   } catch (err) {
-    console.log(`Corpus pulled: unknown (${err.message})`);
+    console.log(`Corpus file modified: unknown (${err.message})`);
   }
   console.log('This tool ranks candidates. The Customer Success Engineer decides.');
 }
