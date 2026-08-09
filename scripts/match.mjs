@@ -57,7 +57,7 @@ export const SYNONYMS = {
 // categories. Without this, "no_cache is being ignored" detects "cache"
 // as an engine and penalizes every real engine issue.
 // Derived by reading data/prefixes.txt. This is the single source of truth;
-// verdict.mjs imports it rather than keeping its own copy.
+// rerun.mjs imports it rather than keeping its own copy.
 // NOTE: entries here must be written in normalizePrefix's output form, which
 // has punctuation replaced by spaces. So "UI/UX" is listed as "ui ux".
 export const NON_ENGINE_PREFIXES = new Set([
