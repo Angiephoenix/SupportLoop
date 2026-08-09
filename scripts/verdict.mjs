@@ -7,6 +7,7 @@
 // Usage: node scripts/verdict.mjs "Google Shopping returns duplicate results"
 
 import { readFile, stat } from 'node:fs/promises';
+import { pathToFileURL } from 'node:url';
 import {
   buildIndex,
   search,
@@ -16,35 +17,83 @@ import {
 } from './match.mjs';
 import { rerunForIssue, printRerun } from './rerun.mjs';
 
-// ---- Editable mapping tables -------------------------------------------------------
+// ---- Repository-state model -------------------------------------------------------
+//
+// SerpApi's status labels do not all describe the same dimension.
+//
+// Current first-party label descriptions, the 943-issue open-corpus audit,
+// and manual checks of closed issues support four separate families:
+//   priority/planning       freezer, queued, prioritized, urgent, doom
+//   workflow                triage, wip
+//   outcome                 completed, wontfix
+//   customer communication users notified
+//
+// The 943-issue corpus contains no issue with more than one priority label,
+// while wip, triage and users-notified can coexist with priority labels.
+// SupportLoop therefore reports every family instead of using "first match
+// wins" across unrelated dimensions.
 
-// Status label -> verdict name. Checked in this order; FIRST MATCH WINS.
-// This ordering is a real decision, not an accident: an issue carrying both
-// "status: freezer" and "status: wip" (e.g. #30) resolves to Engineering
-// Active, because the more recent signal is treated as the truer one.
-// Reorder these entries if you decide otherwise.
-export const STATUS_TO_VERDICT = [
-  { statuses: ['prioritized', 'urgent', 'wip'], verdict: 'Engineering Active' },
-  { statuses: ['queued'], verdict: 'Engineering Backlog' },
-  { statuses: ['users notified'], verdict: 'Engineering Backlog' },
-  { statuses: ['triage'], verdict: 'Needs Assessment' },
-  // freezer handled specially in resolveVerdict()
+export const PRIORITY_STATUSES = [
+  'freezer',
+  'queued',
+  'prioritized',
+  'urgent',
+  'doom',
 ];
 
-export const FREEZER_REVALIDATE_VERDICT = 'Historical Reference (Revalidate)';
-export const FREEZER_VERDICT = 'Historical Reference';
+export const WORKFLOW_STATUSES = [
+  'triage',
+  'wip',
+];
+
+export const OUTCOME_STATUSES = [
+  'completed',
+  'wontfix',
+];
+
+export const COMMUNICATION_STATUSES = [
+  'users notified',
+];
+
+export const STATUS_DESCRIPTIONS = {
+  freezer: "Something we don't want to work on yet",
+  queued: 'Ready to work on',
+  prioritized: 'Prioritized work',
+  urgent: 'Urgent work',
+  doom: 'Immediate attention needed',
+  triage: 'Review and triage needed',
+  wip: 'Work in progress',
+  completed: 'Completed work',
+  wontfix: "Decided that we won't work on that",
+  'users notified': 'Users were notified about the change',
+};
+
+const KNOWN_STATUSES = [
+  ...PRIORITY_STATUSES,
+  ...WORKFLOW_STATUSES,
+  ...OUTCOME_STATUSES,
+  ...COMMUNICATION_STATUSES,
+];
+
 export const UNLABELLED_VERDICT = 'Unlabelled';
-export const FREEZER_REVALIDATE_MAX_COMMENTS = 0;
-export const FREEZER_REVALIDATE_MIN_DAYS_SINCE_UPDATE = 365;
+export const STATE_NEEDS_VERIFICATION_VERDICT = 'Repository State Needs Verification';
 
 // Verdict name -> one-line internal diagnosis.
+//
+// Priority-only verdicts deliberately do not claim active engineering work.
+// Only status:wip directly supports that claim.
 export const VERDICT_DIAGNOSIS = {
-  'Engineering Active': 'Receiving active engineering attention',
-  'Engineering Backlog': 'Accepted into the backlog, not currently receiving active engineering attention',
-  'Needs Assessment': 'Awaiting engineering assessment',
-  'Historical Reference': 'Historical issue with no current engineering activity',
-  'Historical Reference (Revalidate)': 'Historical issue with no current engineering activity and no recorded discussion',
-  Unlabelled: 'Not yet categorised in the repository',
+  'Work in Progress': 'Repository marks the work as in progress',
+  'Needs Assessment': 'Repository marks this for review and triage',
+  'Completed': 'Repository marks the work as completed',
+  "Won't Fix": 'Repository records a decision not to work on this',
+  'Immediate Attention': 'Repository marks this as needing immediate attention; work-in-progress state is not indicated',
+  'Urgent': 'Repository marks this as urgent; work-in-progress state is not indicated',
+  'Prioritized': 'Repository marks this as prioritized; work-in-progress state is not indicated',
+  'Ready for Work': 'Repository marks this as ready to work on; work-in-progress state is not indicated',
+  'Not Planned Yet': 'Repository indicates this is not wanted for work yet',
+  'Repository State Needs Verification': 'Repository carries multiple values within a state family; verify the current state before interpreting it',
+  Unlabelled: 'No recognized repository status label is present',
 };
 
 // Confidence tier rule: signal count -> tier name.
@@ -55,27 +104,16 @@ export function confidenceTier(n) {
 }
 
 // ---- Repository activity -------------------------------------------------------
-// Labels are a lagging indicator: somebody has to remember to change them.
-// updated_at and comment count are leading indicators that move on their own.
-// This block reports the leading ones separately rather than letting either
-// override the other, so the CSE reconciles them instead of the tool guessing.
+// updated_at and comment count describe observed activity on the issue record.
+// They are reported separately from label meaning. Recent repository activity
+// does not prove engineering work has started, and an old update timestamp does
+// not erase a priority or workflow label.
 export const ACTIVITY_RECENT_MAX_DAYS = 30;
 export const ACTIVITY_DORMANT_MIN_DAYS = 365;
 
 export const ACTIVITY_RECENT = 'Recent activity on the record';
 export const ACTIVITY_QUIET = 'No recent activity on the record';
 export const ACTIVITY_DORMANT = 'Dormant';
-
-// What each verdict implies about current engineering attention. Used only to
-// detect a contradiction with observed activity, never to change the verdict.
-export const VERDICT_IMPLIES_ACTIVITY = {
-  'Engineering Active': true,
-  'Engineering Backlog': false,
-  'Needs Assessment': false,
-  'Historical Reference': false,
-  'Historical Reference (Revalidate)': false,
-  Unlabelled: false,
-};
 
 function activityState(issue, now) {
   const sinceUpdate = daysBetween(issue.updated_at, now);
@@ -84,111 +122,214 @@ function activityState(issue, now) {
   return ACTIVITY_QUIET;
 }
 
-// Returns a plain-language contradiction line, or null when label and record agree.
-function activityContradiction(verdict, state, issue, now) {
-  const implies = VERDICT_IMPLIES_ACTIVITY[verdict];
-  const sinceUpdate = daysBetween(issue.updated_at, now).toFixed(1);
-
-  if (implies === false && state === ACTIVITY_RECENT) {
-    return `The verdict is ${verdict}, but the record was updated ${sinceUpdate} days ago with ${issue.comments} comment(s). The label may be behind the record. Confirm current state before replying.`;
-  }
-  if (implies === true && state === ACTIVITY_DORMANT) {
-    return `The verdict is ${verdict}, but nothing has touched the record in ${sinceUpdate} days. The label may be stale. Confirm current state before replying.`;
-  }
-  return null;
-}
-
-// Verdict name -> next-best-action checklist. One imperative line per item.
-export const NEXT_BEST_ACTION = {
-  'Engineering Active': [
-    "Confirm the customer's report matches this issue's described behaviour",
-    'Share the issue link so the customer can track it themselves',
-    'Log the customer against the issue for notification if your workflow supports it',
-  ],
-  'Engineering Backlog': [
-    "Confirm the customer's report matches this issue's described behaviour",
-    'Share the issue link so the customer can track it themselves',
-    'Set expectations that this is accepted but not actively worked',
-  ],
-  'Needs Assessment': [
-    "Confirm the customer's report matches this issue's described behaviour",
-    'Collect a playground link and a search inspect link if not already present',
-    'Flag internally that this issue is awaiting assessment',
-  ],
-  'Historical Reference': [
-    'Confirm the customer is experiencing this now',
-    'Check whether the described behaviour has changed since the issue was last updated',
-    'Escalate as a new report if evidence suggests it is still occurring',
-  ],
-  'Historical Reference (Revalidate)': [
-    'Confirm the customer is experiencing this now',
-    'Collect a playground link and a search inspect link',
-    'Evaluate whether new evidence justifies reopening or filing fresh',
-  ],
-  Unlabelled: [
-    "Confirm the customer's report matches this issue's described behaviour",
-    'Collect a playground link and a search inspect link if not already present',
-    'Flag internally that this issue has no status label yet',
-  ],
-};
-
-// Verdict name -> customer communication guidance (2-4 sentences). Guidance
-// on what to convey, not a drafted message. No timelines, no workaround
-// claims, no sprint language.
-export const CUSTOMER_COMMUNICATION_STRATEGY = {
-  'Engineering Active': 'Let the customer know their report matches a known issue that engineering is currently working on. Avoid any estimate of when it will be resolved. Do not describe what the fix will involve.',
-  'Engineering Backlog': 'Let the customer know their report matches a known issue that has been accepted for future work. Be clear that it is not currently being worked on. Avoid any estimate of when work might begin.',
-  'Needs Assessment': 'Let the customer know their report matches an issue that has been raised but not yet assessed by engineering. Avoid characterising it as confirmed or as scheduled. Invite the customer to share any additional detail that would help assessment.',
-  'Historical Reference': 'Let the customer know a similar report exists in the historical record but shows no current engineering activity. Avoid implying it is being actively worked or that it was resolved. Ask the customer for current evidence of the behaviour before treating it as confirmed.',
-  'Historical Reference (Revalidate)': 'Let the customer know a similar report exists but is old and has no recorded discussion. Ask the customer for current evidence before treating the match as confirmed. Avoid implying this is an active or resolved issue either way.',
-  Unlabelled: 'Let the customer know their report resembles an existing entry that has not yet been categorised internally. Avoid stating what will happen to it. Flag it internally for triage rather than making any commitment to the customer.',
-};
-
 // ---- Status label extraction -------------------------------------------------------
-const KNOWN_STATUSES = [
-  'prioritized',
-  'urgent',
-  'wip',
-  'queued',
-  'triage',
-  'freezer',
-  'users notified',
-];
 
-function extractStatuses(labels) {
+export function extractStatuses(labels) {
   const lower = (labels || []).map((l) => l.trim().toLowerCase());
   const found = new Set();
+
   for (const status of KNOWN_STATUSES) {
     if (lower.includes(status) || lower.includes(`status: ${status}`)) {
       found.add(status);
     }
   }
+
   return found;
 }
 
-// ---- Verdict resolution -------------------------------------------------------
-function resolveVerdict(issue, now) {
+function presentFrom(statuses, family) {
+  return family.filter((status) => statuses.has(status));
+}
+
+export function resolveRepositoryState(issue) {
   const statuses = extractStatuses(issue.labels);
 
-  for (const rule of STATUS_TO_VERDICT) {
-    if (rule.statuses.some((s) => statuses.has(s))) {
-      return rule.verdict;
-    }
+  return {
+    statuses,
+    priorities: presentFrom(statuses, PRIORITY_STATUSES),
+    workflow: presentFrom(statuses, WORKFLOW_STATUSES),
+    outcomes: presentFrom(statuses, OUTCOME_STATUSES),
+    communication: presentFrom(statuses, COMMUNICATION_STATUSES),
+  };
+}
+
+function familyHasConflict(repositoryState) {
+  return (
+    repositoryState.priorities.length > 1 ||
+    repositoryState.workflow.length > 1 ||
+    repositoryState.outcomes.length > 1
+  );
+}
+
+// A terminal outcome can coexist with planning/workflow labels in the
+// repository. That does not erase the outcome, but it is a state-consistency
+// warning worth surfacing before a CSE makes a customer-facing commitment.
+//
+// Manual verification on closed issue #3442 showed status:wontfix and
+// status:users notified added after a not-planned decision, while status:queued
+// was added later and remains present. On 2026-08-07, a GitHub search found
+// four closed issues carrying both status:wontfix and status:queued.
+export function repositoryStateVerificationNote(repositoryState) {
+  if (repositoryState.outcomes.length === 0) return null;
+
+  const otherState = [
+    ...repositoryState.priorities,
+    ...repositoryState.workflow,
+  ];
+
+  if (otherState.length === 0) return null;
+
+  const outcomes = repositoryState.outcomes.join(', ');
+  const coexisting = otherState.join(', ');
+
+  return `The repository carries terminal outcome "${outcomes}" alongside planning/workflow state "${coexisting}". Confirm the current repository state before making a customer-facing commitment.`;
+}
+
+// The verdict is a headline for the strongest operational evidence, not a
+// replacement for the repository-state facets printed underneath it.
+//
+// Outcome answers what was decided.
+// Workflow answers what is happening.
+// Priority answers how the work is positioned when no workflow/outcome state
+// is present.
+//
+// A priority label is never used to infer that engineering work has started.
+export function resolveVerdict(repositoryState) {
+  if (familyHasConflict(repositoryState)) {
+    return STATE_NEEDS_VERIFICATION_VERDICT;
   }
 
-  if (statuses.has('freezer')) {
-    const sinceUpdate = daysBetween(issue.updated_at, now);
-    if (
-      issue.comments === FREEZER_REVALIDATE_MAX_COMMENTS &&
-      sinceUpdate > FREEZER_REVALIDATE_MIN_DAYS_SINCE_UPDATE
-    ) {
-      return FREEZER_REVALIDATE_VERDICT;
-    }
-    return FREEZER_VERDICT;
-  }
+  if (repositoryState.outcomes.includes('completed')) return 'Completed';
+  if (repositoryState.outcomes.includes('wontfix')) return "Won't Fix";
+
+  if (repositoryState.workflow.includes('wip')) return 'Work in Progress';
+  if (repositoryState.workflow.includes('triage')) return 'Needs Assessment';
+
+  if (repositoryState.priorities.includes('doom')) return 'Immediate Attention';
+  if (repositoryState.priorities.includes('urgent')) return 'Urgent';
+  if (repositoryState.priorities.includes('prioritized')) return 'Prioritized';
+  if (repositoryState.priorities.includes('queued')) return 'Ready for Work';
+  if (repositoryState.priorities.includes('freezer')) return 'Not Planned Yet';
 
   return UNLABELLED_VERDICT;
 }
+
+// Returns a plain-language verification cue when observed activity makes an
+// explicit workflow/urgency label worth re-checking. It never changes the
+// label-derived state.
+//
+// We intentionally do not flag "recent activity" against freezer/queued/
+// prioritized. A comment or edit is activity on the record, not proof that
+// engineering work has started.
+function activityVerificationNote(repositoryState, state, issue, now) {
+  if (state !== ACTIVITY_DORMANT) return null;
+
+  // If one family already contains conflicting labels, the state itself must
+  // be reconciled before activity can be used to qualify any one of them.
+  if (familyHasConflict(repositoryState)) return null;
+
+  const sinceUpdate = daysBetween(issue.updated_at, now).toFixed(1);
+
+  if (repositoryState.workflow.includes('wip')) {
+    return `The repository marks this as work in progress, but nothing has touched the record in ${sinceUpdate} days. Confirm the current work state before making a time-sensitive customer claim.`;
+  }
+
+  if (repositoryState.workflow.includes('triage')) {
+    return `The repository says review and triage are needed, but nothing has touched the record in ${sinceUpdate} days. Confirm whether that assessment is still pending before replying.`;
+  }
+
+  if (
+    repositoryState.priorities.includes('urgent') ||
+    repositoryState.priorities.includes('doom')
+  ) {
+    const priority = repositoryState.priorities[0];
+    return `The repository priority is ${priority}, but nothing has touched the record in ${sinceUpdate} days. Confirm that the priority is still current before representing its urgency to the customer.`;
+  }
+
+  return null;
+}
+
+// Verdict name -> next-best-action checklist.
+//
+// This wording is intentionally conservative. A later UI pass can improve
+// phrasing, but these actions must not reintroduce claims the repository does
+// not support.
+export const NEXT_BEST_ACTION = {
+  'Work in Progress': [
+    "Confirm the customer's report matches this issue's described behaviour",
+    'Check the latest issue context before making any timing claim',
+    'Log the customer against the issue for notification if your workflow supports it',
+  ],
+  'Needs Assessment': [
+    "Confirm the customer's report matches this issue's described behaviour",
+    'Collect a playground link and a search inspect link if not already present',
+    'Flag internally that review and triage are still needed',
+  ],
+  'Completed': [
+    "Confirm the customer's current behaviour matches the issue that was marked completed",
+    'Check the latest issue context before describing the problem as resolved for this customer',
+    'Treat materially different current evidence as a new investigation',
+  ],
+  "Won't Fix": [
+    "Confirm the customer's report matches this issue's described behaviour",
+    'Check whether the current evidence materially differs from the issue that was declined',
+    'Do not imply future work has been committed',
+  ],
+  'Immediate Attention': [
+    "Confirm the customer's report matches this issue's described behaviour",
+    'Check the current repository record before making a time-sensitive claim',
+    'Do not infer that implementation has started unless status:wip is also present',
+  ],
+  'Urgent': [
+    "Confirm the customer's report matches this issue's described behaviour",
+    'Check the current repository record before making a time-sensitive claim',
+    'Do not infer that implementation has started unless status:wip is also present',
+  ],
+  'Prioritized': [
+    "Confirm the customer's report matches this issue's described behaviour",
+    'Treat prioritization as priority evidence, not proof that work has started',
+    'Log the customer against the issue for notification if your workflow supports it',
+  ],
+  'Ready for Work': [
+    "Confirm the customer's report matches this issue's described behaviour",
+    'Treat the queued label as ready-for-work evidence, not proof that work has started',
+    'Log the customer against the issue for notification if your workflow supports it',
+  ],
+  'Not Planned Yet': [
+    "Confirm the customer's report matches this issue's described behaviour",
+    'Collect current evidence if the customer is experiencing the behaviour now',
+    'Do not imply that work has been scheduled or started',
+  ],
+  'Repository State Needs Verification': [
+    'Inspect the current repository labels before making a state claim',
+    "Confirm the customer's report matches the issue's described behaviour",
+    'Avoid customer-facing statements about priority or work state until the labels are reconciled',
+  ],
+  Unlabelled: [
+    "Confirm the customer's report matches this issue's described behaviour",
+    'Collect a playground link and a search inspect link if not already present',
+    'Flag internally that this issue has no recognized status label yet',
+  ],
+};
+
+// Verdict name -> customer communication guidance.
+//
+// This remains guidance, not drafted copy. A later UI pass can rewrite the
+// phrasing; for now every entry is constrained to claims supported by the
+// repository state.
+export const CUSTOMER_COMMUNICATION_STRATEGY = {
+  'Work in Progress': 'Let the customer know their report matches an issue that the repository currently marks as work in progress. Avoid any estimate of when it will be resolved, and check the latest issue context before making a time-sensitive claim.',
+  'Needs Assessment': 'Let the customer know their report matches an issue that is marked for review and triage. Do not say engineering has accepted or started work on it. Invite the customer to share any additional evidence that would help assessment.',
+  'Completed': 'Let the customer know the matching repository issue is marked completed, but verify their current behaviour before describing their case as resolved. If planning or workflow labels still coexist with that outcome, verify the current repository state before treating completion as final. If their evidence materially differs from the completed issue, continue the investigation rather than forcing the old outcome onto the new report.',
+  "Won't Fix": 'Let the customer know the matching repository issue records a decision not to work on that report. Do not imply future work has been committed. If planning or workflow labels still coexist with that outcome, verify the current repository state before making a commitment. If the customer has materially different current evidence, treat that evidence on its own merits.',
+  'Immediate Attention': 'Let the customer know the matching issue is marked as needing immediate attention. Do not say implementation has started unless the repository also marks the work as in progress, and do not give a timeline.',
+  'Urgent': 'Let the customer know the matching issue is marked urgent. Do not say implementation has started unless the repository also marks the work as in progress, and do not give a timeline.',
+  'Prioritized': 'Let the customer know the matching issue is marked prioritized. Prioritization does not by itself mean work has started, so avoid describing it as actively being worked or giving a timeline.',
+  'Ready for Work': 'Let the customer know the matching issue is marked ready to work on. Do not describe that as work already being in progress, and avoid any estimate of when work might begin.',
+  'Not Planned Yet': 'Let the customer know a matching issue exists, but do not imply that work is scheduled or in progress. Ask for current evidence when it would help establish whether the customer is seeing the same behaviour now.',
+  'Repository State Needs Verification': 'Do not make a customer-facing claim about the issue state until the repository labels are reconciled. You can acknowledge the matching report and continue gathering evidence without speculating about priority, ownership, or timing.',
+  Unlabelled: 'Let the customer know their report resembles an existing entry that has no recognized status label. Avoid stating what will happen to it. Continue gathering evidence and flag the missing state internally.',
+};
 
 // ---- Confidence signals -------------------------------------------------------
 function engineTokensOf(queryEngine) {
@@ -274,6 +415,7 @@ function computeConfidenceSignals({ results, queryEngine }) {
 }
 
 // ---- Printing -------------------------------------------------------
+
 function printTopMatch(issue, now) {
   console.log('=== 1. TOP MATCH ===\n');
   console.log(`#${issue.number}  ${issue.title}`);
@@ -286,30 +428,58 @@ function printTopMatch(issue, now) {
   );
 }
 
-function printVerdict(verdict) {
+function formatFamily(values) {
+  if (values.length === 0) return 'not indicated';
+
+  return values
+    .map((value) => `${value} — ${STATUS_DESCRIPTIONS[value]}`)
+    .join('; ');
+}
+
+function printVerdict(verdict, repositoryState) {
   console.log('\n=== 2. VERDICT ===\n');
   console.log(verdict);
   console.log(VERDICT_DIAGNOSIS[verdict] ?? '(no diagnosis defined for this verdict)');
+
+  console.log('\nRepository state:');
+  console.log(`  priority/planning: ${formatFamily(repositoryState.priorities)}`);
+  console.log(`  workflow: ${formatFamily(repositoryState.workflow)}`);
+  console.log(`  outcome: ${formatFamily(repositoryState.outcomes)}`);
+  console.log(`  customer communication: ${formatFamily(repositoryState.communication)}`);
+
+  const stateVerificationNote = repositoryStateVerificationNote(repositoryState);
+  if (stateVerificationNote) {
+    console.log(`\nNOTE: ${stateVerificationNote}`);
+  }
+
+  return stateVerificationNote;
 }
 
-function printRepositoryActivity(issue, verdict, now) {
+function printRepositoryActivity(issue, repositoryState, now) {
   console.log('\n=== 2b. REPOSITORY ACTIVITY ===\n');
+
   const state = activityState(issue, now);
   console.log(state);
   console.log(
     `last update ${daysBetween(issue.updated_at, now).toFixed(1)} days ago, ${issue.comments} comment(s)`
   );
 
-  const statuses = extractStatuses(issue.labels);
-  if (statuses.has('users notified')) {
-    console.log('Customers affected by this issue have already been notified. Check what they were told before replying.');
+  if (repositoryState.communication.includes('users notified')) {
+    console.log('Repository indicates users were notified about the change. Check what was communicated before replying.');
   }
 
-  const contradiction = activityContradiction(verdict, state, issue, now);
-  if (contradiction) {
-    console.log(`\nNOTE: ${contradiction}`);
+  const verificationNote = activityVerificationNote(
+    repositoryState,
+    state,
+    issue,
+    now
+  );
+
+  if (verificationNote) {
+    console.log(`\nNOTE: ${verificationNote}`);
   }
-  return { state, contradiction };
+
+  return { state, verificationNote };
 }
 
 function printConfidence(signals) {
@@ -324,22 +494,54 @@ function printConfidence(signals) {
   console.log(`Tier: ${confidenceTier(matched)}`);
 }
 
-function printNextBestAction(verdict, contradiction) {
+function printNextBestAction(
+  verdict,
+  verificationNote,
+  stateVerificationNote,
+  repositoryState
+) {
   console.log('\n=== 5. NEXT BEST ACTION ===\n');
-  if (contradiction) {
-    console.log('- Reconcile the label against the record before anything else, see Repository Activity above');
+
+  if (stateVerificationNote) {
+    console.log('- Reconcile the repository state labels before making a customer-facing commitment');
   }
+
+  if (verificationNote) {
+    console.log('- Verify the current repository activity before making a time-sensitive claim, see Repository Activity above');
+  }
+
+  const usersAlreadyNotified =
+    repositoryState.communication.includes('users notified');
+
+  if (usersAlreadyNotified) {
+    console.log('- Review what was previously communicated to users before sending a new reply');
+  }
+
   const items = NEXT_BEST_ACTION[verdict];
   if (!items) {
     console.log('(no checklist defined for this verdict)');
     return;
   }
-  items.forEach((item) => console.log(`- ${item}`));
+
+  for (const item of items) {
+    if (
+      usersAlreadyNotified &&
+      item === 'Log the customer against the issue for notification if your workflow supports it'
+    ) {
+      continue;
+    }
+
+    console.log(`- ${item}`);
+  }
 }
 
-function printCommunicationStrategy(verdict) {
+function printCommunicationStrategy(verdict, repositoryState) {
   console.log('\n=== 6. CUSTOMER COMMUNICATION STRATEGY ===\n');
   console.log(CUSTOMER_COMMUNICATION_STRATEGY[verdict] ?? '(no guidance defined for this verdict)');
+
+  if (repositoryState.communication.includes('users notified')) {
+    console.log('The repository also indicates users were notified about the change. Review that communication before replying so you do not contradict or duplicate it.');
+  }
 }
 
 async function printFooter() {
@@ -354,6 +556,7 @@ async function printFooter() {
 }
 
 // ---- Main -------------------------------------------------------
+
 async function main() {
   const queryText = process.argv.slice(2).join(' ').trim();
 
@@ -382,10 +585,15 @@ async function main() {
 
   printTopMatch(issue, now);
 
-  const verdict = resolveVerdict(issue, now);
-  printVerdict(verdict);
+  const repositoryState = resolveRepositoryState(issue);
+  const verdict = resolveVerdict(repositoryState);
+  const stateVerificationNote = printVerdict(verdict, repositoryState);
 
-  const { contradiction } = printRepositoryActivity(issue, verdict, now);
+  const { verificationNote } = printRepositoryActivity(
+    issue,
+    repositoryState,
+    now
+  );
 
   printConfidence(computeConfidenceSignals({ results, queryEngine }));
 
@@ -398,13 +606,24 @@ async function main() {
   });
   printRerun(rerun);
 
-  printNextBestAction(verdict, contradiction);
-  printCommunicationStrategy(verdict);
+  printNextBestAction(
+    verdict,
+    verificationNote,
+    stateVerificationNote,
+    repositoryState
+  );
+  printCommunicationStrategy(verdict, repositoryState);
 
   await printFooter();
 }
 
-main().catch((err) => {
-  console.error('Fatal error:', err.message || err);
-  process.exit(1);
-});
+const isDirectRun =
+  process.argv[1] !== undefined &&
+  import.meta.url === pathToFileURL(process.argv[1]).href;
+
+if (isDirectRun) {
+  main().catch((err) => {
+    console.error('Fatal error:', err.message || err);
+    process.exit(1);
+  });
+}
