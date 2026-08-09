@@ -159,6 +159,8 @@ Activity can trigger a verification note, but it does not rewrite the repository
 
 It does **not** claim that an arbitrary bug has been reproduced.
 
+Issue type does not itself determine re-run eligibility. In particular, `type: improvement` receives no special exclusion and no special execution path. If the re-run layer has a technically runnable reported search, it can execute that request and report what came back. That output is evidence about the request, not automatic proof that the requested improvement was reproduced.
+
 Two searches can enter the same re-run machinery:
 
 1. the first Playground link attached to the matched repository issue;
@@ -358,7 +360,8 @@ These are known boundaries of the current build, not hidden assumptions:
 - **Signal 4:** the "top three share the same engine" confidence signal currently observes post-multiplier ranking; a pre-multiplier BM25 definition is under review.
 - **Structured investigation context:** Intake currently carries some supplied evidence through the query text. A dedicated `InvestigationContext` must land before Response Body becomes live evidence.
 - **Playground selection:** the issue re-run uses the first Playground link deterministically and reports when more than one exists.
-- **`type: improvement` re-runs:** current eligibility is based on runnable evidence rather than issue type. The improvement-specific policy is still being formally audited.
+- **Evidence relevance for runnable links:** the current re-run layer establishes technical runnability and shows what a reported search returned, but it does not yet classify whether that execution is direct reproduction evidence, relevant baseline evidence, or executable context that does not materially answer the investigation question. That distinction should be represented in the structured investigation model and Timeline rather than inferred from issue type.
+- **`type: improvement` re-runs:** settled. Issue type does not gate Live Re-run eligibility. Improvement issues receive no special exclusion and no special execution path.
 - **No Investigation Timeline yet:** the CLI prints evidence blocks, but a replayable timeline artifact has not been implemented.
 - **No formal automated test runner yet:** changes are currently defended with syntax checks, controlled imports, corpus audits, fixtures, and targeted regression runs.
 
@@ -385,7 +388,7 @@ Deferred beyond the first release:
 - Learning Center
 - Playground Builder
 
-The near-term sequence is to settle the `type: improvement` re-run policy, settle Signal 4, and then make the investigation replayable through a first-class Investigation Timeline. A structured `InvestigationContext` must land before Response Body becomes live evidence.
+The near-term sequence is to settle Signal 4 and then make the investigation replayable through a first-class Investigation Timeline. A structured `InvestigationContext` must land before Response Body becomes live evidence.
 
 ---
 
