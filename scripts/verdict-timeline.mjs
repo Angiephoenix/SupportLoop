@@ -1,0 +1,351 @@
+// scripts/verdict-timeline.mjs
+//
+// Canonical Timeline phase validation for Verdict orchestration.
+//
+// The validator recognizes only legal ordered prefixes of the Stage 1
+// Timeline. It does not collect evidence, create relevance judgments, infer
+// classifications, write the investigation, or produce downstream guidance.
+
+import {
+  TIMELINE_STATUS_COMPLETED,
+  TIMELINE_STATUS_FAILED,
+  TIMELINE_STATUS_SKIPPED,
+} from './investigation.mjs';
+import {
+  STATE_RERAN,
+  STATE_NO_SEARCH,
+  STATE_NOT_REPRODUCIBLE,
+  STATE_FAILED,
+} from './rerun.mjs';
+import {
+  assemblePlaygroundObservations,
+  assertValidPlaygroundEvidenceRelevanceResult,
+} from './playground-evidence-relevance.mjs';
+
+export const GUIDED_INTAKE_STEP_ID = 'guided_intake';
+export const ISSUE_MATCHING_STEP_ID = 'issue_matching';
+export const REPOSITORY_STATE_STEP_ID = 'repository_state';
+export const MATCH_CONFIDENCE_STEP_ID = 'match_confidence';
+export const REPORTED_RERUN_STEP_ID = 'reported_search_rerun';
+export const CUSTOMER_RERUN_STEP_ID = 'customer_search_rerun';
+export const REQUEST_COMPARISON_STEP_ID = 'request_comparison';
+export const RESPONSE_COMPARISON_STEP_ID = 'response_shape_comparison';
+export const PLAYGROUND_EVIDENCE_RELEVANCE_STEP_ID =
+  'playground_evidence_relevance';
+export const NEXT_BEST_ACTION_STEP_ID = 'next_best_action';
+export const CUSTOMER_COMMUNICATION_STEP_ID =
+  'customer_communication_strategy';
+
+export const NO_MATCH_REASON =
+  'No issue matched above the evidence floor';
+export const NO_EXECUTABLE_OBSERVATIONS_REASON =
+  'No successful Playground re-run observations were available for relevance judgment';
+
+export const VERDICT_PHASE_FRESH_EVIDENCE_COLLECTION =
+  'fresh_evidence_collection';
+export const VERDICT_PHASE_NO_MATCH_FINALIZING =
+  'no_match_finalizing';
+export const VERDICT_PHASE_AWAITING_RELEVANCE =
+  'awaiting_relevance';
+export const VERDICT_PHASE_RELEVANCE_NOT_REQUIRED =
+  'relevance_not_required';
+export const VERDICT_PHASE_RELEVANCE_COMPLETE =
+  'relevance_complete';
+export const VERDICT_PHASE_FINALIZED = 'finalized';
+
+export const CANONICAL_VERDICT_TIMELINE_STEP_IDS = Object.freeze([
+  GUIDED_INTAKE_STEP_ID,
+  ISSUE_MATCHING_STEP_ID,
+  REPOSITORY_STATE_STEP_ID,
+  MATCH_CONFIDENCE_STEP_ID,
+  REPORTED_RERUN_STEP_ID,
+  CUSTOMER_RERUN_STEP_ID,
+  REQUEST_COMPARISON_STEP_ID,
+  RESPONSE_COMPARISON_STEP_ID,
+  PLAYGROUND_EVIDENCE_RELEVANCE_STEP_ID,
+  NEXT_BEST_ACTION_STEP_ID,
+  CUSTOMER_COMMUNICATION_STEP_ID,
+]);
+
+const TERMINAL_TIMELINE_STATUSES = new Set([
+  TIMELINE_STATUS_COMPLETED,
+  TIMELINE_STATUS_SKIPPED,
+  TIMELINE_STATUS_FAILED,
+]);
+
+const RERUN_STATES = new Set([
+  STATE_RERAN,
+  STATE_NO_SEARCH,
+  STATE_NOT_REPRODUCIBLE,
+  STATE_FAILED,
+]);
+
+function isPlainObject(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    return false;
+  }
+
+  const prototype = Object.getPrototypeOf(value);
+  return prototype === Object.prototype || prototype === null;
+}
+
+function assertPlainObject(value, label) {
+  if (!isPlainObject(value)) {
+    throw new Error(`${label} must be a plain object`);
+  }
+}
+
+function requireNonEmptyString(value, label) {
+  if (typeof value !== 'string' || value.trim() === '') {
+    throw new Error(`${label} must be a non-empty string`);
+  }
+  return value;
+}
+
+function assertTerminalStep(step, index) {
+  const label = `investigation artifact.timeline[${index}]`;
+  assertPlainObject(step, label);
+
+  const expectedId = CANONICAL_VERDICT_TIMELINE_STEP_IDS[index];
+  if (step.id !== expectedId) {
+    throw new Error(
+      `${label}.id must be ${expectedId}; Timeline gaps, duplicates, and reordering are not legal`
+    );
+  }
+  if (step.sequence !== index + 1) {
+    throw new Error(`${label}.sequence must be ${index + 1}`);
+  }
+  if (!TERMINAL_TIMELINE_STATUSES.has(step.status)) {
+    throw new Error(`${label}.status is not a terminal Timeline status`);
+  }
+  requireNonEmptyString(step.reason, `${label}.reason`);
+}
+
+function selectedIssueFromMatching(step) {
+  if (step.status !== TIMELINE_STATUS_COMPLETED) {
+    throw new Error('issue_matching must be completed');
+  }
+  if (!isPlainObject(step.result)) {
+    throw new Error('issue_matching.result must be a plain object');
+  }
+  if (!Object.prototype.hasOwnProperty.call(step.result, 'selectedIssue')) {
+    throw new Error('issue_matching.result.selectedIssue is required');
+  }
+
+  const selectedIssue = step.result.selectedIssue;
+  if (selectedIssue === null) return null;
+
+  assertPlainObject(selectedIssue, 'issue_matching.result.selectedIssue');
+  if (!Number.isInteger(selectedIssue.number) || selectedIssue.number <= 0) {
+    throw new Error(
+      'issue_matching.result.selectedIssue.number must be a positive integer'
+    );
+  }
+
+  return selectedIssue;
+}
+
+function assertNoMatchPrefix(timeline) {
+  for (let index = 2; index < timeline.length; index += 1) {
+    const step = timeline[index];
+    if (step.status !== TIMELINE_STATUS_SKIPPED) {
+      throw new Error(
+        `${step.id} must be skipped after issue_matching selected no issue`
+      );
+    }
+    if (step.reason !== NO_MATCH_REASON) {
+      throw new Error(
+        `${step.id}.reason must preserve the existing no-match reason`
+      );
+    }
+    if (step.result !== null) {
+      throw new Error(`${step.id}.result must be null after no match`);
+    }
+  }
+}
+
+function assertCompleted(step, id) {
+  if (step.status !== TIMELINE_STATUS_COMPLETED) {
+    throw new Error(`${id} must be completed for a matched investigation`);
+  }
+}
+
+function assertRerunStep(step, { mayBeSkipped }) {
+  if (step.status === TIMELINE_STATUS_SKIPPED) {
+    if (!mayBeSkipped) {
+      throw new Error(`${step.id} cannot be skipped for a matched issue`);
+    }
+    if (step.result !== null) {
+      throw new Error(`${step.id}.result must be null when the step is skipped`);
+    }
+    return;
+  }
+
+  assertPlainObject(step.result, `${step.id}.result`);
+  const state = requireNonEmptyString(
+    step.result.state,
+    `${step.id}.result.state`
+  );
+  if (!RERUN_STATES.has(state)) {
+    throw new Error(`${step.id}.result.state is not recognized`);
+  }
+
+  const expectedStatus =
+    state === STATE_FAILED
+      ? TIMELINE_STATUS_FAILED
+      : TIMELINE_STATUS_COMPLETED;
+  if (step.status !== expectedStatus) {
+    throw new Error(
+      `${step.id}.status must be ${expectedStatus} for re-run state ${state}`
+    );
+  }
+}
+
+function assertComparisonStep(step) {
+  if (
+    step.status !== TIMELINE_STATUS_COMPLETED &&
+    step.status !== TIMELINE_STATUS_SKIPPED
+  ) {
+    throw new Error(`${step.id} must be completed or skipped`);
+  }
+  if (step.status === TIMELINE_STATUS_SKIPPED && step.result !== null) {
+    throw new Error(`${step.id}.result must be null when the step is skipped`);
+  }
+}
+
+function assertMatchedEvidenceCheckpoint(timeline) {
+  assertCompleted(timeline[2], REPOSITORY_STATE_STEP_ID);
+  assertCompleted(timeline[3], MATCH_CONFIDENCE_STEP_ID);
+  assertRerunStep(timeline[4], { mayBeSkipped: false });
+  assertRerunStep(timeline[5], { mayBeSkipped: true });
+  assertComparisonStep(timeline[6]);
+  assertComparisonStep(timeline[7]);
+}
+
+function assertSkippedRelevance(step) {
+  if (step.status !== TIMELINE_STATUS_SKIPPED) {
+    throw new Error(
+      `${PLAYGROUND_EVIDENCE_RELEVANCE_STEP_ID} must be skipped when no successful observation exists`
+    );
+  }
+  if (step.reason !== NO_EXECUTABLE_OBSERVATIONS_REASON) {
+    throw new Error(
+      `${PLAYGROUND_EVIDENCE_RELEVANCE_STEP_ID}.reason must state that no successful observation was available`
+    );
+  }
+  if (step.result !== null) {
+    throw new Error(
+      `${PLAYGROUND_EVIDENCE_RELEVANCE_STEP_ID}.result must be null when skipped`
+    );
+  }
+}
+
+function assertCompletedRelevance(step, observations) {
+  if (step.status !== TIMELINE_STATUS_COMPLETED) {
+    throw new Error(
+      `${PLAYGROUND_EVIDENCE_RELEVANCE_STEP_ID} must be completed before Verdict can resume`
+    );
+  }
+
+  assertValidPlaygroundEvidenceRelevanceResult(observations, step.result);
+}
+
+function assertDownstreamPrefix(timeline) {
+  if (timeline.length >= 10) {
+    assertCompleted(timeline[9], NEXT_BEST_ACTION_STEP_ID);
+  }
+  if (timeline.length >= 11) {
+    assertCompleted(timeline[10], CUSTOMER_COMMUNICATION_STEP_ID);
+  }
+}
+
+// Returns a factual phase description without changing the artifact. Relevance
+// semantics remain owned by Slice 1. A completed result containing deferred
+// judgments is therefore a valid completed relevance checkpoint.
+export function assertLegalVerdictTimelinePhase(artifact) {
+  assertPlainObject(artifact, 'investigation artifact');
+  if (!Array.isArray(artifact.timeline)) {
+    throw new Error('investigation artifact.timeline must be an array');
+  }
+
+  const timeline = artifact.timeline;
+  if (timeline.length === 0) {
+    throw new Error('investigation Timeline must contain guided_intake');
+  }
+  if (timeline.length > CANONICAL_VERDICT_TIMELINE_STEP_IDS.length) {
+    throw new Error('investigation Timeline contains steps after finalization');
+  }
+
+  timeline.forEach(assertTerminalStep);
+
+  if (timeline[0].status !== TIMELINE_STATUS_COMPLETED) {
+    throw new Error('guided_intake must be completed');
+  }
+
+  if (timeline.length === 1) {
+    return {
+      phase: VERDICT_PHASE_FRESH_EVIDENCE_COLLECTION,
+      matchedIssue: null,
+      observations: [],
+      relevanceStep: null,
+    };
+  }
+
+  const matchedIssue = selectedIssueFromMatching(timeline[1]);
+  if (matchedIssue === null) {
+    assertNoMatchPrefix(timeline);
+
+    return {
+      phase:
+        timeline.length === CANONICAL_VERDICT_TIMELINE_STEP_IDS.length
+          ? VERDICT_PHASE_FINALIZED
+          : VERDICT_PHASE_NO_MATCH_FINALIZING,
+      matchedIssue: null,
+      observations: [],
+      relevanceStep:
+        timeline.find(
+          (step) => step.id === PLAYGROUND_EVIDENCE_RELEVANCE_STEP_ID
+        ) ?? null,
+    };
+  }
+
+  if (timeline.length < 8) {
+    throw new Error(
+      'matched investigation has an incomplete evidence-collection prefix; Verdict will not rerun historical work'
+    );
+  }
+
+  assertMatchedEvidenceCheckpoint(timeline);
+  const observations = assemblePlaygroundObservations(timeline);
+
+  if (timeline.length === 8) {
+    return {
+      phase:
+        observations.length > 0
+          ? VERDICT_PHASE_AWAITING_RELEVANCE
+          : VERDICT_PHASE_RELEVANCE_NOT_REQUIRED,
+      matchedIssue,
+      observations,
+      relevanceStep: null,
+    };
+  }
+
+  const relevanceStep = timeline[8];
+  if (observations.length > 0) {
+    assertCompletedRelevance(relevanceStep, observations);
+  } else {
+    assertSkippedRelevance(relevanceStep);
+  }
+
+  assertDownstreamPrefix(timeline);
+
+  return {
+    phase:
+      timeline.length === CANONICAL_VERDICT_TIMELINE_STEP_IDS.length
+        ? VERDICT_PHASE_FINALIZED
+        : VERDICT_PHASE_RELEVANCE_COMPLETE,
+    matchedIssue,
+    observations,
+    relevanceStep,
+  };
+}

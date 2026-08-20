@@ -2,7 +2,7 @@
 
 **Investigation Copilot for Customer Success Engineers**
 
-SupportLoop turns a customer report into a traceable investigation: collect only useful evidence, find relevant repository issues, interpret repository state, re-run reported searches when possible, compare the customer's request with the reported request, and suggest the next support action without pretending the tool knows more than the evidence supports.
+SupportLoop turns a customer report into a traceable investigation: collect only useful evidence, find relevant repository issues, interpret repository state, re-run reported searches when possible, compare the customer's request with the reported request, capture a CSE-confirmed judgment about executable evidence relevance, and suggest the next support action without pretending the tool knows more than the evidence supports.
 
 > It asks only the questions an experienced Customer Success Engineer would ask, and only when the answers can immediately influence the investigation.
 
@@ -32,48 +32,23 @@ Four principles govern the current build:
 
 SupportLoop is currently a **CLI investigation prototype** with the Stage 1 investigation path implemented and persisted as a replayable Investigation Timeline.
 
-```text
-Customer description
-        |
-        v
-Guided Intake
-        |
-        v
-Investigation artifact created
-        |
-        v
-Issue Matching
-        |
-        v
-Repository-state Interpretation
-        |
-        v
-Match Confidence
-        |
-        v
-Live Re-run of Reported Search
-        |
-        +-----------------------------+
-        |                             |
-        | customer Playground URL     | no customer URL
-        v                             |
-Customer Search Re-run                |
-        |                             |
-        v                             |
-Request Parameter Comparison          |
-        |                             |
-        v                             |
-Response Shape Comparison             |
-        +---------------+-------------+
-                        |
-                        v
-              Next Best Action
-                        |
-                        v
-        Customer Communication Strategy
-                        |
-                        v
-              Investigation Timeline
+```mermaid
+flowchart TD
+  A[Customer description] --> B[Guided Intake]
+  B --> C[Investigation artifact]
+  C --> D[Issue Matching]
+  D --> E[Repository State and Match Confidence]
+  E --> F[Reported and optional Customer Re-runs]
+  F --> G[Request and Response Comparisons]
+  G --> H{Successful re-run observation?}
+  H -- Yes --> I[Pause for CSE relevance judgment]
+  I --> J[Validate and persist submission]
+  J --> K[Resume Verdict]
+  H -- No --> L[Persist factual relevance skip]
+  K --> M[Next Best Action]
+  L --> M
+  M --> N[Customer Communication Strategy]
+  N --> O[Finalized Investigation Timeline]
 ```
 
 The current decision logic is deliberately deterministic. A model does not choose intake questions, repository-state meanings, re-run eligibility, confidence tiers, Timeline statuses, or the next support action.
@@ -84,6 +59,11 @@ The canonical Stage 1 flow is:
 intake.mjs
   -> data/investigations/<id>.json
   -> verdict.mjs --investigation <path>
+  -> when successful observations exist:
+       CSE-authored judgment JSON
+       -> submission validation
+       -> validated Timeline persistence
+       -> verdict.mjs --investigation <path> --resume
   -> same JSON artifact updated after each step
 ```
 
@@ -165,10 +145,24 @@ The current Stage 1 Timeline is:
 6. `customer_search_rerun`
 7. `request_comparison`
 8. `response_shape_comparison`
-9. `next_best_action`
-10. `customer_communication_strategy`
+9. `playground_evidence_relevance`
+10. `next_best_action`
+11. `customer_communication_strategy`
 
 If Issue Matching finds no candidate above the evidence floor, `issue_matching` is still `completed`, because the matcher did its job. Every downstream Stage 1 step is then persisted as `skipped` with the reason that no issue matched above the evidence floor.
+
+If an issue matches but neither re-run produces a successful executable observation, `playground_evidence_relevance` is persisted as `skipped` with a factual zero-observation reason. Verdict then continues to Next Best Action and Customer Communication Strategy in the same invocation. No CSE judgment submission or resume command is required.
+
+If one or more unique successful observations exist, Verdict stops after `response_shape_comparison`. It does not append a relevance result. A CSE-authored submission must pass the shared relevance validator and be persisted as one completed `playground_evidence_relevance` step before Verdict can resume. A completed relevance step may contain `deferred` judgments. `deferred` is a judgment state, not a Timeline status, so the Timeline step remains `completed`.
+
+Canonical Verdict orchestration recognizes strict ordered Timeline phases:
+
+- fresh evidence collection: only completed `guided_intake` is present;
+- awaiting relevance: comparisons are complete and successful observations require judgment;
+- relevance complete: a valid completed judgment step is present, or a factual zero-observation skip is ready to continue;
+- finalized: all 11 canonical steps are present exactly once.
+
+No-match skip prefixes can be completed without rerunning matching. Gaps, duplicate IDs, reordering, invalid sequence numbers, malformed status mappings, historical relevance insertion, and attempts to resume a finalized artifact are rejected.
 
 ### Replay evidence
 
@@ -203,6 +197,10 @@ The SHA-256 is the exact corpus identity. The modified timestamp is descriptive 
 Re-run steps persist execution provenance and the response evidence needed by downstream comparison.
 
 When the reported and customer requests resolve to the same cache key, SupportLoop stores the response once and records a reference from the customer path to the reported-search observation. It does not persist the same response twice and present one observation as two.
+
+The relevance step stores exactly one assessment per unique successful observation. A shared cache key remains one observation with every reported and customer role preserved. Each role scope receives exactly one CSE-confirmed judgment, and judgments for `reported_request` and `customer_request` may differ.
+
+Judgment provenance includes `decisionSource: cse_confirmed` and `decidedAt`. Every non-null `behaviourUnderReview` carries its own source and reference to either `context.customerDescription` or the matched issue and corpus provenance. Identical observation identity never erases claim provenance.
 
 ## Guided Intake and the evidence contract
 
@@ -369,6 +367,35 @@ If both links resolve to the same cache key, SupportLoop treats them as one sear
 
 If the requests differ, response differences are reported with an explicit warning that the parameter difference may explain the response difference.
 
+## Playground evidence relevance
+
+Executable Playground evidence is judged per unique successful re-run observation, not once for the whole investigation. Observation identity is the stored response owner plus cache key. Reported and customer paths with the same cache key therefore share one assessment while retaining both roles and scopes.
+
+Each scoped CSE judgment has one of two states:
+
+- `classified`
+- `deferred`
+
+The classifications are:
+
+- `direct_reproduction_evidence`
+- `relevant_baseline_evidence`
+- `non_material_executable_context`
+
+`deferred` is not a fourth classification. It means the CSE confirmed that the persisted observation does not expose enough semantic evidence to answer the behavioural question. It does not mean baseline evidence, non-material context, rerun failure, skipped orchestration, or evidence that the behaviour was absent.
+
+Direct reproduction evidence is deliberately narrow:
+
+> The referenced observation directly displayed the stated behaviour for that request at the recorded retrieval time.
+
+It never silently becomes a conclusion that the customer's issue was reproduced. `observedBehaviour` is required only for `direct_reproduction_evidence`. It remains optional for the other two classifications and may be null for `deferred`.
+
+Relevance and freshness are orthogonal. A stale cache entry may directly display a behaviour at its recorded retrieval time while remaining insufficient evidence about current behaviour. Cache age does not automatically change its relevance classification. Committed fixtures remain test and demo machinery and cannot support direct reproduction evidence.
+
+SupportLoop does not infer relevance from request equality, response-shape counts, issue type, Match Confidence, repository state, or cache age. It does not extract a behavioural predicate or manufacture `cse_confirmed`, `behaviourUnderReview`, `deferred`, or a classification. The current capture boundary is an explicit CSE-authored JSON submission validated against the persisted Investigation artifact.
+
+The completed relevance step is currently an execution gate for downstream guidance. Next Best Action and Customer Communication Strategy continue to use the persisted repository verdict and verification notes, and they record the relevance step status as their prerequisite. They do not transform a scoped relevance judgment into a broader customer-facing reproduction claim.
+
 ## Corpus and analysis tooling
 
 The local corpus is built from **open issues only** in `serpapi/public-roadmap`.
@@ -475,7 +502,37 @@ node --env-file=.env.local scripts/verdict.mjs \
   --investigation 'data/investigations/<id>.json'
 ```
 
-Timeline v1 is single-pass. `verdict.mjs --investigation` requires an artifact with exactly one completed `guided_intake` step and no downstream Stage 1 steps. Running Verdict again against an artifact that already contains downstream steps fails before appending anything. Start a new investigation instead of rewriting or duplicating an existing Timeline.
+The initial Verdict invocation has three legal outcomes:
+
+1. no issue matches, so every downstream step including Playground Evidence Relevance is skipped with the existing no-match reason;
+2. an issue matches but no successful re-run observation exists, so relevance is skipped factually and downstream guidance completes immediately;
+3. one or more unique successful observations exist, so Verdict pauses after response comparison and prints the CSE judgment workflow.
+
+For the third outcome, author a judgment submission JSON file outside SupportLoop. SupportLoop does not prefill semantic behaviours, classifications, deferred states, or CSE confirmation. Validate the explicit file:
+
+```bash
+node scripts/playground-evidence-relevance-submission.mjs \
+  --investigation 'data/investigations/<id>.json' \
+  --submission '<cse-judgment.json>'
+```
+
+Persist the same validated submission:
+
+```bash
+node scripts/playground-evidence-relevance-persistence.mjs \
+  --investigation 'data/investigations/<id>.json' \
+  --submission '<cse-judgment.json>'
+```
+
+Then resume Verdict:
+
+```bash
+node scripts/verdict.mjs \
+  --investigation 'data/investigations/<id>.json' \
+  --resume
+```
+
+Resume loads the persisted Timeline, validates its exact ordered phase, validates the completed relevance result through the shared Slice 1 contract, and appends only Next Best Action and Customer Communication Strategy. It never reruns matching, repository-state interpretation, Match Confidence, SerpApi, either re-run, request comparison, or response comparison. A finalized artifact rejects another resume before any append.
 
 The repository ignores `.env.local`. Never commit API keys.
 
@@ -487,6 +544,8 @@ For a deliberate no-credit investigation:
 env -u SERPAPI_KEY node scripts/verdict.mjs \
   --investigation 'data/investigations/<id>.json'
 ```
+
+Submission validation, relevance persistence, and Verdict resume do not perform live searches. Keeping `SERPAPI_KEY` unset during regression tests still provides defense against accidental credit use.
 
 ### 4. Inspect matcher candidates directly
 
@@ -502,7 +561,7 @@ The original direct-query Verdict entry point remains available for manual diagn
 node scripts/verdict.mjs "Google Shopping is returning duplicate results across pages"
 ```
 
-The investigation artifact flow is the canonical workflow when replayable provenance is required.
+The investigation artifact flow is the canonical workflow when replayable provenance and CSE relevance judgment are required. Direct-query diagnostics do not create a replay artifact and therefore do not provide the pause, submission, persistence, or resume contract.
 
 ### 6. Run Re-run directly for manual diagnostics
 
@@ -527,7 +586,11 @@ SupportLoop/
 │   ├── intake.mjs
 │   ├── investigation.mjs
 │   ├── match.mjs
+│   ├── playground-evidence-relevance.mjs
+│   ├── playground-evidence-relevance-submission.mjs
+│   ├── playground-evidence-relevance-persistence.mjs
 │   ├── rerun.mjs
+│   ├── verdict-timeline.mjs
 │   └── verdict.mjs
 └── data/                            # generated locally and gitignored
     ├── issues.json
@@ -549,6 +612,8 @@ It does not:
 - infer active implementation from a priority label;
 - declare a repository issue a duplicate;
 - call one successful re-run proof that a bug is reproduced;
+- turn a scoped direct-reproduction judgment into a claim that the customer's issue is reproduced;
+- manufacture CSE confirmation, a behaviour under review, a deferred judgment, or a relevance classification;
 - hide conflicting repository labels;
 - compare one cached response against itself and call it corroboration;
 - persist or reuse API keys found in Playground links;
@@ -569,7 +634,9 @@ These are known boundaries of the current build, not hidden assumptions:
 - **Free-text engine detection:** engine-like phrases in ordinary title text can sometimes be resolved instead of the explicit first prefix. This is known matcher technical debt and is separate from Investigation Timeline work.
 - **Multi-prefix issue titles:** engine extraction is based on the first bracketed title prefix, so issues carrying more than one engine prefix can be harder to match reliably.
 - **Playground selection:** the issue re-run uses the first Playground link deterministically and reports when more than one exists.
-- **Evidence relevance for runnable links:** the current re-run layer establishes technical runnability and shows what a reported search returned, but it does not yet classify whether that execution is direct reproduction evidence, relevant baseline evidence, or executable context that does not materially answer the investigation question. This distinction should become structured investigation evidence rather than being inferred from issue type.
+- **CSE judgment authoring:** the current capture boundary is an explicit CSE-authored JSON file. SupportLoop validates and persists it but does not yet provide an interactive editor or another decided authoring surface.
+- **Semantic evidence limits:** current re-run summaries may not expose enough response content to answer every behavioural question. A CSE can persist `deferred` without forcing a classification.
+- **Downstream relevance use:** the validated relevance step currently gates Next Best Action and Customer Communication Strategy. Existing downstream guidance remains repository-based and does not yet add classification-specific actions or phrasing.
 - **`type: improvement` re-runs:** settled. Issue type does not gate Live Re-run eligibility. Improvement issues receive no special exclusion and no special execution path.
 - **No formal automated test runner yet:** changes are currently defended with syntax checks, controlled imports, corpus audits, fixtures, targeted regression runs, artifact invariants, and no-credit investigation runs.
 
@@ -595,7 +662,7 @@ Deferred beyond the first release:
 - Learning Center
 - Playground Builder
 
-The next near-term architectural step is to classify the relevance of executable Playground evidence inside the investigation itself: direct reproduction evidence, relevant baseline evidence, or executable context that does not materially answer the investigation question. Response Body should remain locked until Root Cause Explorer has a live consumer for it.
+The next near-term engineering step is repo-owned no-credit regression coverage for the strict Verdict phase machine and the validate, persist, and resume lifecycle. Response Body remains locked until Root Cause Explorer has a live consumer for it.
 
 ---
 

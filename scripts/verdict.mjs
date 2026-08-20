@@ -5,6 +5,7 @@
 // engineering decisions, never promises timelines, never declares a
 // duplicate, and never asserts a workaround exists.
 // Usage: node scripts/verdict.mjs "Google Shopping returns duplicate results"
+//    or: node scripts/verdict.mjs --investigation <artifact.json> [--resume]
 
 import { readFile, stat } from 'node:fs/promises';
 import { pathToFileURL } from 'node:url';
@@ -34,6 +35,21 @@ import {
   printTimelineView,
   displayPath,
 } from './investigation.mjs';
+import {
+  assertLegalVerdictTimelinePhase,
+  CANONICAL_VERDICT_TIMELINE_STEP_IDS,
+  PLAYGROUND_EVIDENCE_RELEVANCE_STEP_ID,
+  NEXT_BEST_ACTION_STEP_ID,
+  CUSTOMER_COMMUNICATION_STEP_ID,
+  NO_MATCH_REASON,
+  NO_EXECUTABLE_OBSERVATIONS_REASON,
+  VERDICT_PHASE_FRESH_EVIDENCE_COLLECTION,
+  VERDICT_PHASE_NO_MATCH_FINALIZING,
+  VERDICT_PHASE_AWAITING_RELEVANCE,
+  VERDICT_PHASE_RELEVANCE_NOT_REQUIRED,
+  VERDICT_PHASE_RELEVANCE_COMPLETE,
+  VERDICT_PHASE_FINALIZED,
+} from './verdict-timeline.mjs';
 
 // ---- Repository-state model -------------------------------------------------------
 //
@@ -601,45 +617,53 @@ function printCommunicationStrategy(strategy) {
 }
 
 function parseArgs(argv) {
-  const args = [...argv];
+  const queryParts = [];
   let investigationPath = null;
+  let resume = false;
 
-  const idx = args.indexOf('--investigation');
-  if (idx !== -1) {
-    investigationPath = args[idx + 1] || null;
-    args.splice(idx, investigationPath ? 2 : 1);
+  for (let index = 0; index < argv.length; index += 1) {
+    const arg = argv[index];
+
+    if (arg === '--investigation') {
+      if (investigationPath !== null) {
+        throw new Error('--investigation may be supplied only once');
+      }
+      const value = argv[index + 1];
+      if (!value || value.startsWith('--')) {
+        throw new Error('--investigation requires a file path');
+      }
+      investigationPath = value;
+      index += 1;
+      continue;
+    }
+
+    if (arg === '--resume') {
+      if (resume) throw new Error('--resume may be supplied only once');
+      resume = true;
+      continue;
+    }
+
+    if (arg.startsWith('--')) {
+      throw new Error(`unsupported argument: ${arg}`);
+    }
+
+    queryParts.push(arg);
+  }
+
+  if (resume && !investigationPath) {
+    throw new Error('--resume requires --investigation');
+  }
+  if (investigationPath && queryParts.length > 0) {
+    throw new Error(
+      'query text cannot be combined with --investigation; use the persisted InvestigationContext'
+    );
   }
 
   return {
-    queryText: args.join(' ').trim(),
+    queryText: queryParts.join(' ').trim(),
     investigationPath,
+    resume,
   };
-}
-
-function assertInvestigationReadyForVerdict(artifact) {
-  const timeline = artifact?.timeline;
-
-  if (
-    !Array.isArray(timeline) ||
-    timeline.length === 0 ||
-    timeline[0]?.id !== 'guided_intake' ||
-    timeline[0]?.status !== 'completed'
-  ) {
-    throw new Error(
-      'investigation must contain one completed guided_intake step before Verdict can run'
-    );
-  }
-
-  if (timeline.length > 1) {
-    const downstreamIds = timeline
-      .slice(1)
-      .map((step) => step.id)
-      .filter(Boolean);
-
-    throw new Error(
-      `investigation already contains downstream Timeline steps: ${downstreamIds.join(', ') || '(unknown)'}. Start a new investigation instead of rerunning Verdict on the same artifact`
-    );
-  }
 }
 
 function serializeMatchResult(row, rank) {
@@ -739,13 +763,252 @@ async function recordSkippedSteps(
   }
 }
 
-async function printFooter() {
+async function finishNoMatchTimeline(investigationState) {
+  if (!investigationState) return;
+
+  const remainingIds = CANONICAL_VERDICT_TIMELINE_STEP_IDS.slice(
+    investigationState.artifact.timeline.length
+  );
+
+  await recordSkippedSteps(
+    investigationState,
+    remainingIds,
+    NO_MATCH_REASON
+  );
+}
+
+async function recordNoObservationRelevanceStep(investigationState) {
+  return recordStep(investigationState, {
+    id: PLAYGROUND_EVIDENCE_RELEVANCE_STEP_ID,
+    status: 'skipped',
+    reason: NO_EXECUTABLE_OBSERVATIONS_REASON,
+    inputs: {
+      successfulObservationCount: 0,
+    },
+    provenance: {
+      component: 'scripts/playground-evidence-relevance.mjs',
+      derivation: 'assemblePlaygroundObservations',
+    },
+    result: null,
+  });
+}
+
+function shellQuote(value) {
+  return `'${String(value).replaceAll("'", `'"'"'`)}'`;
+}
+
+function printRelevanceHandoff(investigationState, observationCount) {
+  const investigationPath = displayPath(investigationState.filePath);
+  const quotedInvestigation = shellQuote(investigationPath);
+  const submission = "'<cse-judgment.json>'";
+
+  console.log('\n=== 5. PLAYGROUND EVIDENCE RELEVANCE ===\n');
+  console.log(
+    `Verdict paused after response comparison because ${observationCount} unique successful Playground observation(s) require genuine CSE relevance judgment.`
+  );
+  console.log(
+    'SupportLoop did not create a behaviour under review, a deferred judgment, a classification, or CSE-confirmed provenance.'
+  );
+  console.log('\nNext workflow:');
+  console.log('1. Author a CSE judgment submission JSON file.');
+  console.log(
+    `2. Validate it: node scripts/playground-evidence-relevance-submission.mjs --investigation ${quotedInvestigation} --submission ${submission}`
+  );
+  console.log(
+    `3. Persist it: node scripts/playground-evidence-relevance-persistence.mjs --investigation ${quotedInvestigation} --submission ${submission}`
+  );
+  console.log(
+    `4. Resume Verdict: node scripts/verdict.mjs --investigation ${quotedInvestigation} --resume`
+  );
+}
+
+function requirePersistedGuidanceContext(artifact) {
+  const repositoryStep = artifact.timeline[2];
+  const result = repositoryStep?.result;
+
+  if (!result || typeof result !== 'object' || Array.isArray(result)) {
+    throw new Error(
+      'repository_state has no persisted result for downstream replay'
+    );
+  }
+
+  const verdict = result.verdict;
+  if (typeof verdict !== 'string' || !NEXT_BEST_ACTION[verdict]) {
+    throw new Error(
+      'repository_state.result.verdict is not recognized for downstream replay'
+    );
+  }
+
+  const repositoryState = result.repositoryState;
+  if (
+    !repositoryState ||
+    typeof repositoryState !== 'object' ||
+    Array.isArray(repositoryState)
+  ) {
+    throw new Error(
+      'repository_state.result.repositoryState is required for downstream replay'
+    );
+  }
+
+  for (const field of [
+    'priorities',
+    'workflow',
+    'outcomes',
+    'communication',
+  ]) {
+    if (!Array.isArray(repositoryState[field])) {
+      throw new Error(
+        `repository_state.result.repositoryState.${field} must be an array`
+      );
+    }
+  }
+
+  return {
+    verdict,
+    repositoryState,
+    stateVerificationNote: result.stateVerificationNote ?? null,
+    verificationNote: result.activity?.verificationNote ?? null,
+  };
+}
+
+function relevanceGateInput(relevanceStep) {
+  return {
+    stepId: PLAYGROUND_EVIDENCE_RELEVANCE_STEP_ID,
+    status: relevanceStep.status,
+  };
+}
+
+async function appendPersistedDownstreamGuidance(investigationState) {
+  const phaseState = assertLegalVerdictTimelinePhase(
+    investigationState.artifact
+  );
+  if (phaseState.phase !== VERDICT_PHASE_RELEVANCE_COMPLETE) {
+    throw new Error(
+      `downstream guidance requires ${VERDICT_PHASE_RELEVANCE_COMPLETE} phase; current phase is ${phaseState.phase}`
+    );
+  }
+
+  const {
+    verdict,
+    repositoryState,
+    stateVerificationNote,
+    verificationNote,
+  } = requirePersistedGuidanceContext(investigationState.artifact);
+  const relevanceStep = phaseState.relevanceStep;
+
+  const existingNextAction = investigationState.artifact.timeline[9] ?? null;
+  if (existingNextAction) {
+    const actions = existingNextAction.result?.actions;
+    if (
+      !Array.isArray(actions) ||
+      actions.some((action) => typeof action !== 'string')
+    ) {
+      throw new Error(
+        'persisted next_best_action result is not valid for replay'
+      );
+    }
+    printNextBestAction(actions);
+  } else {
+    const nextActionStartedAt = new Date().toISOString();
+    const actions = buildNextBestActions(
+      verdict,
+      verificationNote,
+      stateVerificationNote,
+      repositoryState
+    );
+    printNextBestAction(actions);
+
+    await recordStep(investigationState, {
+      id: NEXT_BEST_ACTION_STEP_ID,
+      status: 'completed',
+      reason:
+        'Next actions were selected from the persisted repository verdict and verification notes after the Playground evidence relevance checkpoint',
+      startedAt: nextActionStartedAt,
+      completedAt: new Date().toISOString(),
+      inputs: {
+        verdict,
+        stateVerificationNote,
+        activityVerificationNote: verificationNote,
+        usersNotified:
+          repositoryState.communication.includes('users notified'),
+        playgroundEvidenceRelevance: relevanceGateInput(relevanceStep),
+      },
+      provenance: {
+        component: 'scripts/verdict.mjs',
+        replaySource: 'investigation_timeline',
+      },
+      result: {
+        actions,
+      },
+    });
+  }
+
+  const existingCommunication =
+    investigationState.artifact.timeline[10] ?? null;
+  if (existingCommunication) {
+    const strategy = existingCommunication.result;
+    if (
+      !strategy ||
+      typeof strategy !== 'object' ||
+      Array.isArray(strategy) ||
+      typeof strategy.guidance !== 'string'
+    ) {
+      throw new Error(
+        'persisted customer_communication_strategy result is not valid for replay'
+      );
+    }
+    printCommunicationStrategy(strategy);
+  } else {
+    const communicationStartedAt = new Date().toISOString();
+    const strategy = buildCommunicationStrategy(verdict, repositoryState);
+    printCommunicationStrategy(strategy);
+
+    await recordStep(investigationState, {
+      id: CUSTOMER_COMMUNICATION_STEP_ID,
+      status: 'completed',
+      reason:
+        'Customer communication guidance was derived from the persisted repository verdict after the Playground evidence relevance checkpoint without adding unsupported commitments',
+      startedAt: communicationStartedAt,
+      completedAt: new Date().toISOString(),
+      inputs: {
+        verdict,
+        usersNotified:
+          repositoryState.communication.includes('users notified'),
+        playgroundEvidenceRelevance: relevanceGateInput(relevanceStep),
+      },
+      provenance: {
+        component: 'scripts/verdict.mjs',
+        replaySource: 'investigation_timeline',
+      },
+      result: strategy,
+    });
+  }
+
+  const finalized = assertLegalVerdictTimelinePhase(
+    investigationState.artifact
+  );
+  if (finalized.phase !== VERDICT_PHASE_FINALIZED) {
+    throw new Error('Verdict did not reach a finalized Timeline phase');
+  }
+}
+
+async function printFooter({ artifact = null } = {}) {
   console.log('\n---');
-  try {
-    const st = await stat(DATA_PATH);
-    console.log(`Corpus file modified: ${st.mtime.toString()}`);
-  } catch (err) {
-    console.log(`Corpus file modified: unknown (${err.message})`);
+  if (artifact) {
+    const matchingStep = artifact.timeline.find(
+      (step) => step.id === 'issue_matching'
+    );
+    const modifiedAt = matchingStep?.provenance?.corpus?.modifiedAt;
+    console.log(
+      `Corpus file modified: ${modifiedAt ?? 'not recorded in persisted matching provenance'}`
+    );
+  } else {
+    try {
+      const st = await stat(DATA_PATH);
+      console.log(`Corpus file modified: ${st.mtime.toString()}`);
+    } catch (err) {
+      console.log(`Corpus file modified: unknown (${err.message})`);
+    }
   }
   console.log('This tool ranks candidates. The Customer Success Engineer decides.');
 }
@@ -756,14 +1019,129 @@ async function main() {
   const parsedArgs = parseArgs(process.argv.slice(2));
 
   let investigationState = null;
+  let investigationPhaseState = null;
   let queryText = parsedArgs.queryText;
   let customerDescription = queryText;
   let customerLink = null;
 
   if (parsedArgs.investigationPath) {
     const loaded = await loadInvestigation(parsedArgs.investigationPath);
-    assertInvestigationReadyForVerdict(loaded.artifact);
     investigationState = loaded;
+    investigationPhaseState = assertLegalVerdictTimelinePhase(
+      loaded.artifact
+    );
+
+    if (parsedArgs.resume) {
+      if (
+        investigationPhaseState.phase !==
+        VERDICT_PHASE_RELEVANCE_COMPLETE
+      ) {
+        throw new Error(
+          `--resume requires ${VERDICT_PHASE_RELEVANCE_COMPLETE} phase; current phase is ${investigationPhaseState.phase}`
+        );
+      }
+      if (investigationPhaseState.relevanceStep.status !== 'completed') {
+        throw new Error(
+          '--resume is only for a completed CSE relevance judgment; zero-observation relevance skips continue without --resume'
+        );
+      }
+
+      console.log('Resuming from persisted Playground evidence relevance.');
+      console.log(`Investigation: ${displayPath(loaded.filePath)}\n`);
+      await appendPersistedDownstreamGuidance(investigationState);
+      printTimelineView(investigationState.artifact, {
+        filePath: investigationState.filePath,
+      });
+      await printFooter({ artifact: investigationState.artifact });
+      return;
+    }
+
+    if (
+      investigationPhaseState.phase ===
+      VERDICT_PHASE_NO_MATCH_FINALIZING
+    ) {
+      await finishNoMatchTimeline(investigationState);
+      console.log(
+        'No issue matched above the evidence floor. Remaining downstream steps were skipped without rerunning historical work.'
+      );
+      printTimelineView(investigationState.artifact, {
+        filePath: investigationState.filePath,
+      });
+      await printFooter({ artifact: investigationState.artifact });
+      return;
+    }
+
+    if (
+      investigationPhaseState.phase ===
+      VERDICT_PHASE_AWAITING_RELEVANCE
+    ) {
+      printRelevanceHandoff(
+        investigationState,
+        investigationPhaseState.observations.length
+      );
+      printTimelineView(investigationState.artifact, {
+        filePath: investigationState.filePath,
+      });
+      await printFooter({ artifact: investigationState.artifact });
+      return;
+    }
+
+    if (
+      investigationPhaseState.phase ===
+      VERDICT_PHASE_RELEVANCE_NOT_REQUIRED
+    ) {
+      console.log(
+        'No successful Playground re-run observation requires relevance judgment. Continuing from persisted evidence.'
+      );
+      await recordNoObservationRelevanceStep(investigationState);
+      await appendPersistedDownstreamGuidance(investigationState);
+      printTimelineView(investigationState.artifact, {
+        filePath: investigationState.filePath,
+      });
+      await printFooter({ artifact: investigationState.artifact });
+      return;
+    }
+
+    if (
+      investigationPhaseState.phase ===
+      VERDICT_PHASE_RELEVANCE_COMPLETE
+    ) {
+      if (investigationPhaseState.relevanceStep.status === 'completed') {
+        const quotedPath = shellQuote(displayPath(loaded.filePath));
+        console.log(
+          'A valid completed CSE relevance step is present. Resume Verdict with:'
+        );
+        console.log(
+          `node scripts/verdict.mjs --investigation ${quotedPath} --resume`
+        );
+        return;
+      }
+
+      console.log(
+        'No successful Playground re-run observation requires relevance judgment. Continuing from the persisted factual skip.'
+      );
+      await appendPersistedDownstreamGuidance(investigationState);
+      printTimelineView(investigationState.artifact, {
+        filePath: investigationState.filePath,
+      });
+      await printFooter({ artifact: investigationState.artifact });
+      return;
+    }
+
+    if (investigationPhaseState.phase === VERDICT_PHASE_FINALIZED) {
+      throw new Error(
+        'investigation is already finalized; Verdict will not append duplicate downstream steps'
+      );
+    }
+
+    if (
+      investigationPhaseState.phase !==
+      VERDICT_PHASE_FRESH_EVIDENCE_COLLECTION
+    ) {
+      throw new Error(
+        `unsupported Verdict Timeline phase: ${investigationPhaseState.phase}`
+      );
+    }
 
     customerDescription =
       loaded.artifact.context.customerDescription || '';
@@ -776,7 +1154,7 @@ async function main() {
 
   if (!queryText) {
     console.error(
-      'Usage: node scripts/verdict.mjs "customer complaint text" OR node scripts/verdict.mjs --investigation "data/investigations/<id>.json"'
+      'Usage: node scripts/verdict.mjs "customer complaint text" OR node scripts/verdict.mjs --investigation "data/investigations/<id>.json" [--resume]'
     );
     process.exit(1);
   }
@@ -868,20 +1246,7 @@ async function main() {
       'No issues matched this query above the evidence floor. No verdict to produce.'
     );
 
-    await recordSkippedSteps(
-      investigationState,
-      [
-        'repository_state',
-        'match_confidence',
-        'reported_search_rerun',
-        'customer_search_rerun',
-        'request_comparison',
-        'response_shape_comparison',
-        'next_best_action',
-        'customer_communication_strategy',
-      ],
-      'No issue matched above the evidence floor'
-    );
+    await finishNoMatchTimeline(investigationState);
 
     if (investigationState) {
       printTimelineView(investigationState.artifact, {
@@ -889,7 +1254,9 @@ async function main() {
       });
     }
 
-    await printFooter();
+    await printFooter({
+      artifact: investigationState?.artifact ?? null,
+    });
     return;
   }
 
@@ -1227,6 +1594,41 @@ async function main() {
         'response_shape_comparison',
       ],
       customerSkipReason
+    );
+  }
+
+  if (investigationState) {
+    const checkpoint = assertLegalVerdictTimelinePhase(
+      investigationState.artifact
+    );
+
+    if (checkpoint.phase === VERDICT_PHASE_AWAITING_RELEVANCE) {
+      printRelevanceHandoff(
+        investigationState,
+        checkpoint.observations.length
+      );
+      printTimelineView(investigationState.artifact, {
+        filePath: investigationState.filePath,
+      });
+      await printFooter({ artifact: investigationState.artifact });
+      return;
+    }
+
+    if (checkpoint.phase === VERDICT_PHASE_RELEVANCE_NOT_REQUIRED) {
+      console.log(
+        '\nNo successful Playground re-run observation requires relevance judgment. SupportLoop will record a factual skipped relevance step and continue.'
+      );
+      await recordNoObservationRelevanceStep(investigationState);
+      await appendPersistedDownstreamGuidance(investigationState);
+      printTimelineView(investigationState.artifact, {
+        filePath: investigationState.filePath,
+      });
+      await printFooter({ artifact: investigationState.artifact });
+      return;
+    }
+
+    throw new Error(
+      `fresh evidence collection reached unexpected phase ${checkpoint.phase}`
     );
   }
 

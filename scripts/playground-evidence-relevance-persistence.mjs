@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 // scripts/playground-evidence-relevance-persistence.mjs
 //
-// Slice 3 persists a CSE submission that has already passed the Slice 2
-// capture boundary. It is intentionally non-orchestrated foundation work.
-// The current Verdict flow does not pause at the required checkpoint.
+// Persists a CSE submission that has already passed the explicit Slice 2
+// capture boundary. Verdict orchestrates around this adapter, while this
+// module remains responsible only for validated Timeline persistence.
 //
 // This module does not create submissions, infer judgments, persist skipped
 // relevance steps, run Verdict, or produce downstream guidance.
@@ -14,59 +14,23 @@ import {
   displayPath,
   recordTimelineStep,
   TIMELINE_STATUS_COMPLETED,
-  TIMELINE_STATUS_FAILED,
-  TIMELINE_STATUS_SKIPPED,
 } from './investigation.mjs';
 import {
   loadPlaygroundEvidenceRelevanceSubmission,
 } from './playground-evidence-relevance-submission.mjs';
-
-export const PLAYGROUND_EVIDENCE_RELEVANCE_STEP_ID =
-  'playground_evidence_relevance';
-
-export const NEXT_BEST_ACTION_STEP_ID = 'next_best_action';
-export const CUSTOMER_COMMUNICATION_STEP_ID =
-  'customer_communication_strategy';
-
-const GUIDED_INTAKE_STEP_ID = 'guided_intake';
-const ISSUE_MATCHING_STEP_ID = 'issue_matching';
-const REPORTED_RERUN_STEP_ID = 'reported_search_rerun';
-const CUSTOMER_RERUN_STEP_ID = 'customer_search_rerun';
-const REQUEST_COMPARISON_STEP_ID = 'request_comparison';
-const RESPONSE_COMPARISON_STEP_ID = 'response_shape_comparison';
-
-const TERMINAL_TIMELINE_STATUSES = new Set([
-  TIMELINE_STATUS_COMPLETED,
-  TIMELINE_STATUS_SKIPPED,
-  TIMELINE_STATUS_FAILED,
-]);
-
-const DOWNSTREAM_STEP_IDS = new Set([
+import {
+  assertLegalVerdictTimelinePhase,
+  PLAYGROUND_EVIDENCE_RELEVANCE_STEP_ID,
   NEXT_BEST_ACTION_STEP_ID,
   CUSTOMER_COMMUNICATION_STEP_ID,
-]);
+  VERDICT_PHASE_AWAITING_RELEVANCE,
+} from './verdict-timeline.mjs';
 
-function isPlainObject(value) {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) {
-    return false;
-  }
-
-  const prototype = Object.getPrototypeOf(value);
-  return prototype === Object.prototype || prototype === null;
-}
-
-function assertPlainObject(value, label) {
-  if (!isPlainObject(value)) {
-    throw new Error(`${label} must be a plain object`);
-  }
-}
-
-function requireNonEmptyString(value, label) {
-  if (typeof value !== 'string' || value.trim() === '') {
-    throw new Error(`${label} must be a non-empty string`);
-  }
-  return value;
-}
+export {
+  PLAYGROUND_EVIDENCE_RELEVANCE_STEP_ID,
+  NEXT_BEST_ACTION_STEP_ID,
+  CUSTOMER_COMMUNICATION_STEP_ID,
+};
 
 function canonicalTimestamp(now) {
   const parsed = now instanceof Date ? new Date(now.getTime()) : new Date(now);
@@ -76,134 +40,15 @@ function canonicalTimestamp(now) {
   return parsed.toISOString();
 }
 
-function assertTimelineStructure(timeline) {
-  if (!Array.isArray(timeline)) {
-    throw new Error('investigation artifact.timeline must be an array');
-  }
-  if (timeline.length === 0) {
-    throw new Error('investigation artifact.timeline must not be empty');
-  }
-
-  const indexesById = new Map();
-
-  timeline.forEach((step, index) => {
-    const label = `investigation artifact.timeline[${index}]`;
-    assertPlainObject(step, label);
-
-    const id = requireNonEmptyString(step.id, `${label}.id`);
-    if (indexesById.has(id)) {
-      throw new Error(`investigation Timeline contains duplicate step ${id}`);
-    }
-    indexesById.set(id, index);
-
-    if (step.sequence !== index + 1) {
-      throw new Error(
-        `${label}.sequence must be ${index + 1} before a new step can be appended`
-      );
-    }
-    if (!TERMINAL_TIMELINE_STATUSES.has(step.status)) {
-      throw new Error(`${label}.status is not a terminal Timeline status`);
-    }
-  });
-
-  return indexesById;
-}
-
-function requireStep(indexesById, id) {
-  const index = indexesById.get(id);
-  if (index === undefined) {
-    throw new Error(`investigation Timeline is missing required step ${id}`);
-  }
-  return index;
-}
-
-function assertCompletedStep(timeline, index, id) {
-  if (timeline[index].status !== TIMELINE_STATUS_COMPLETED) {
-    throw new Error(`${id} must be completed before relevance can be persisted`);
-  }
-}
-
 // Validates the append position only. Submission and semantic judgment
 // validation remain owned by the Slice 2 loader and Slice 1 validator.
 export function assertInvestigationReadyForPlaygroundEvidenceRelevancePersistence(
   artifact
 ) {
-  assertPlainObject(artifact, 'investigation artifact');
-  const indexesById = assertTimelineStructure(artifact.timeline);
-
-  if (indexesById.has(PLAYGROUND_EVIDENCE_RELEVANCE_STEP_ID)) {
+  const state = assertLegalVerdictTimelinePhase(artifact);
+  if (state.phase !== VERDICT_PHASE_AWAITING_RELEVANCE) {
     throw new Error(
-      'investigation already contains a playground_evidence_relevance step'
-    );
-  }
-
-  for (const id of DOWNSTREAM_STEP_IDS) {
-    if (indexesById.has(id)) {
-      throw new Error(
-        `investigation already contains downstream step ${id}; relevance cannot be inserted into historical Timeline entries`
-      );
-    }
-  }
-
-  const guidedIntakeIndex = requireStep(
-    indexesById,
-    GUIDED_INTAKE_STEP_ID
-  );
-  const issueMatchingIndex = requireStep(
-    indexesById,
-    ISSUE_MATCHING_STEP_ID
-  );
-  const reportedRerunIndex = requireStep(
-    indexesById,
-    REPORTED_RERUN_STEP_ID
-  );
-  const customerRerunIndex = requireStep(
-    indexesById,
-    CUSTOMER_RERUN_STEP_ID
-  );
-  const requestComparisonIndex = requireStep(
-    indexesById,
-    REQUEST_COMPARISON_STEP_ID
-  );
-  const responseComparisonIndex = requireStep(
-    indexesById,
-    RESPONSE_COMPARISON_STEP_ID
-  );
-
-  if (guidedIntakeIndex !== 0) {
-    throw new Error('guided_intake must be the first Timeline step');
-  }
-  assertCompletedStep(
-    artifact.timeline,
-    guidedIntakeIndex,
-    GUIDED_INTAKE_STEP_ID
-  );
-  assertCompletedStep(
-    artifact.timeline,
-    issueMatchingIndex,
-    ISSUE_MATCHING_STEP_ID
-  );
-
-  const checkpointIndexes = [
-    guidedIntakeIndex,
-    issueMatchingIndex,
-    reportedRerunIndex,
-    customerRerunIndex,
-    requestComparisonIndex,
-    responseComparisonIndex,
-  ];
-
-  for (let index = 1; index < checkpointIndexes.length; index += 1) {
-    if (checkpointIndexes[index] <= checkpointIndexes[index - 1]) {
-      throw new Error(
-        'investigation rerun and comparison steps are not in canonical order'
-      );
-    }
-  }
-
-  if (responseComparisonIndex !== artifact.timeline.length - 1) {
-    throw new Error(
-      'response_shape_comparison must be the final current Timeline step before relevance is persisted'
+      `investigation must be in ${VERDICT_PHASE_AWAITING_RELEVANCE} phase before relevance can be persisted; current phase is ${state.phase}`
     );
   }
 
