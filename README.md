@@ -573,6 +573,20 @@ node --env-file=.env.local scripts/rerun.mjs \
 
 Standalone Re-run remains useful for manual and debugging work, but the canonical Stage 1 workflow passes customer request evidence through the investigation artifact instead.
 
+### 7. Run the no-credit regression suite
+
+The repository owns regression coverage for the strict Verdict Timeline phase machine and the validate, persist, and resume lifecycle. The suite uses synthetic investigation artifacts and invokes the real submission, persistence, and Verdict runtime boundaries.
+
+Run it with `SERPAPI_KEY` explicitly removed from the process environment:
+
+```bash
+env -u SERPAPI_KEY node --test \
+  tests/verdict-timeline.test.mjs \
+  tests/verdict-lifecycle.test.mjs
+```
+
+The lifecycle suite does not require `data/issues.json`, a committed re-run fixture, a local cache entry, or an API key. A successful resume therefore demonstrates that Verdict consumed the persisted Timeline checkpoint rather than rerunning matching or evidence collection.
+
 ## Repository layout
 
 ```text
@@ -592,6 +606,11 @@ SupportLoop/
 │   ├── rerun.mjs
 │   ├── verdict-timeline.mjs
 │   └── verdict.mjs
+├── tests/
+│   ├── support/
+│   │   └── verdict-fixtures.mjs    # synthetic persisted artifact builders
+│   ├── verdict-lifecycle.test.mjs  # validate, persist, resume CLI coverage
+│   └── verdict-timeline.test.mjs   # strict phase and malformed-prefix coverage
 └── data/                            # generated locally and gitignored
     ├── issues.json
     ├── prefixes.txt
@@ -638,7 +657,6 @@ These are known boundaries of the current build, not hidden assumptions:
 - **Semantic evidence limits:** current re-run summaries may not expose enough response content to answer every behavioural question. A CSE can persist `deferred` without forcing a classification.
 - **Downstream relevance use:** the validated relevance step currently gates Next Best Action and Customer Communication Strategy. Existing downstream guidance remains repository-based and does not yet add classification-specific actions or phrasing.
 - **`type: improvement` re-runs:** settled. Issue type does not gate Live Re-run eligibility. Improvement issues receive no special exclusion and no special execution path.
-- **No formal automated test runner yet:** changes are currently defended with syntax checks, controlled imports, corpus audits, fixtures, targeted regression runs, artifact invariants, and no-credit investigation runs.
 
 ## Planned, not yet implemented
 
@@ -662,7 +680,7 @@ Deferred beyond the first release:
 - Learning Center
 - Playground Builder
 
-The next near-term engineering step is repo-owned no-credit regression coverage for the strict Verdict phase machine and the validate, persist, and resume lifecycle. Response Body remains locked until Root Cause Explorer has a live consumer for it.
+The next near-term engineering step is classification-aware, scope-preserving consumption of persisted Playground relevance judgments by Next Best Action and Customer Communication Strategy. Until then, relevance remains an execution gate only. Response Body remains locked until Root Cause Explorer has a live consumer for it.
 
 ---
 
