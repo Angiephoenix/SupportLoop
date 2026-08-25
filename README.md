@@ -114,6 +114,80 @@ The original customer wording is preserved for investigation context except cred
 
 Locked evidence categories are not added to current context as empty future fields. They remain visible in the Guided Intake Timeline snapshot with their `not requested` status and unlock reason until they have a live consumer.
 
+### Response Body evidence foundation
+
+Response Body remains locked in Guided Intake. The current build has no CLI that accepts an external body, no Timeline step that persists one, and no Root Cause Explorer runtime. Slice 8 adds only the deterministic evidence model and safe-ingestion foundation required before those paths can exist.
+
+Existing successful re-run bodies remain owned by their response-owning Timeline step. The Response Body evidence model references them through:
+
+```text
+responseOwnerStepId
+cacheKey
+```
+
+It does not copy the body, create a second observation, or introduce a standalone observation ID. A same-cache customer path must continue to resolve to the reported re-run response owner. The foundation can recognize an externally supplied JSON body as already owned only when its content matches the body behind a system-established or CSE-confirmed request binding. Claimed or unbound evidence is never silently merged.
+
+The legacy re-run `retrievedAt` field is not an exact response capture event. It remains unchanged on its owning Timeline step and is not promoted to `capturedAt`. Until the re-run producer records a genuine capture event, referenced re-run Response Body evidence records `capturedAt: null` with an `unknown` capture-time basis.
+
+The external-body foundation accepts text only in memory and returns a strict evidence value without writing it anywhere. It distinguishes:
+
+- `receivedAt`, when SupportLoop received the body;
+- `providedAt`, when an external actor supplied it, when independently recorded;
+- `capturedAt`, when the response was actually captured, only when explicitly established;
+- capture-time basis: `system_established`, `cse_confirmed`, `claimed`, or `unknown`;
+- request binding: `system_established`, `cse_confirmed`, `claimed`, or `unbound`.
+
+Receipt or provision time never becomes capture time. An unbound response never acquires a request reference.
+External provenance also fails closed on impossible chronology. `providedAt` and `capturedAt` cannot be later than `receivedAt`, and `capturedAt` cannot be later than `providedAt` when both are present.
+
+Safe ingestion currently enforces:
+
+- a 2 MiB limit measured on received bytes before UTF-8 decoding or JSON parsing;
+- valid UTF-8;
+- a maximum JSON nesting depth of 100 levels;
+- atomic rejection above the byte limit, with no internal truncation;
+- separate valid JSON, malformed JSON, and non-JSON states;
+- deterministic redaction for the explicitly supported credential carriers;
+- explicit source completeness provenance instead of assuming an externally supplied body is complete;
+- a SHA-256 and byte count for the received raw input;
+- a separate SHA-256 and byte count for the sanitized persisted representation;
+- inert treatment of scripts, markup, links, command-like text, and instruction-like text.
+
+The raw body is transient and is not included in the returned evidence value. Valid JSON keeps its original number lexemes and ordinary formatting while sensitive values are replaced. Malformed and non-JSON content remains usable as sanitized text evidence. JSON Pointer locators are available only for successfully parsed JSON. UTF-8 byte-range and whole-body locators support JSON, malformed JSON, and non-JSON content.
+
+Credential sanitization is carrier-based, not generic secret detection. The current deterministic policy recognizes:
+
+- JSON property names that normalize to `api_key`, `serpapi_key`, `authorization`, `proxy_authorization`, `x_api_key`, `access_token`, `refresh_token`, `client_secret`, `password`, `cookie`, or `set_cookie`;
+- text assignments using those case-insensitive names with their literal, underscore, or hyphen spellings;
+- URL query parameter names that match that normalized set either literally or after exactly one percent-decoding pass;
+- `Authorization`, `Proxy-Authorization`, and `X-API-Key` header values;
+- complete `Cookie` and `Set-Cookie` header values;
+- URL userinfo between a URL scheme and the host.
+
+The policy does not claim to find credentials stored under unrelated or custom names, inside opaque, encoded, encrypted, or base64 payloads, in parameter names requiring more than one decoding pass, or in arbitrary bearer-like strings outside a recognized carrier. Persisted body content therefore remains untrusted even after sanitization.
+
+Slice 8 JSON Pointer validation is structural only. It validates pointer syntax and requires successfully parsed JSON, but it does not assert that the pointer exists. Slice 9 must resolve every fact locator against the actual referenced response and reject a missing pointer before accepting it as observable-fact provenance. A structurally valid nonexistent pointer is never itself evidence of a fact.
+
+The strict evidence schema contains no observable facts, diagnostic branches, discriminating checks, `rootCause`, or `likelyRootCause`. Those are not ingestion concerns.
+
+### Frozen Root Cause Explorer boundary
+
+Root Cause Explorer remains planned, with this accepted boundary:
+
+> Root Cause Explorer proposes evidence-backed diagnostic branches. The CSE determines the root cause.
+
+Its future result must structurally separate:
+
+```text
+observableFacts
+diagnosticBranches
+discriminatingChecks
+```
+
+A diagnostic branch must cite both response-derived observable facts and approved diagnostic knowledge. A discriminating check must identify the branch or branches it distinguishes and cite either approved diagnostic knowledge or an explicit evidence gap already established from the response. Model intuition alone is not response evidence or diagnostic knowledge.
+
+`insufficient_diagnostic_evidence` is a legitimate successful semantic outcome. Root Cause Explorer must not manufacture a branch or check merely to avoid returning it. Machine-produced `rootCause` and `likelyRootCause` conclusions are outside the contract.
+
 ### Timeline semantics
 
 Every Stage 1 Timeline step uses exactly one orchestration status:
@@ -597,10 +671,11 @@ Run it with `SERPAPI_KEY` explicitly removed from the process environment:
 env -u SERPAPI_KEY node --test \
   tests/verdict-timeline.test.mjs \
   tests/verdict-lifecycle.test.mjs \
-  tests/playground-evidence-relevance-consumption.test.mjs
+  tests/playground-evidence-relevance-consumption.test.mjs \
+  tests/response-body-evidence.test.mjs
 ```
 
-The lifecycle suite does not require `data/issues.json`, a committed re-run fixture, a local cache entry, or an API key. A successful resume therefore demonstrates that Verdict consumed the persisted Timeline checkpoint rather than rerunning matching or evidence collection. It also covers exact preservation of a valid partial Next Best Action and fail-closed rejection of missing or inconsistent partial consumption. The pure-consumer suite covers every frozen classification and judgment state, both scopes, same-cache role preservation, distinct-observation preservation, stale direct evidence, and fixture restrictions.
+The lifecycle suite does not require `data/issues.json`, a committed re-run fixture, a local cache entry, or an API key. A successful resume therefore demonstrates that Verdict consumed the persisted Timeline checkpoint rather than rerunning matching or evidence collection. It also covers exact preservation of a valid partial Next Best Action and fail-closed rejection of missing or inconsistent partial consumption. The pure-consumer suite covers every frozen classification and judgment state, both scopes, same-cache role preservation, distinct-observation preservation, stale direct evidence, and fixture restrictions. The Response Body evidence suite covers the locked Intake boundary, provenance, existing re-run reference reuse, JSON and non-JSON locators, sanitization, invalid UTF-8, exact byte limits, source truncation provenance, and inert treatment of embedded content.
 
 ## Repository layout
 
@@ -620,12 +695,14 @@ SupportLoop/
 │   ├── playground-evidence-relevance-submission.mjs
 │   ├── playground-evidence-relevance-persistence.mjs
 │   ├── rerun.mjs
+│   ├── response-body-evidence.mjs
 │   ├── verdict-timeline.mjs
 │   └── verdict.mjs
 ├── tests/
 │   ├── support/
 │   │   └── verdict-fixtures.mjs    # synthetic persisted artifact builders
 │   ├── playground-evidence-relevance-consumption.test.mjs
+│   ├── response-body-evidence.test.mjs
 │   ├── verdict-lifecycle.test.mjs  # validate, persist, resume CLI coverage
 │   └── verdict-timeline.test.mjs   # strict phase and malformed-prefix coverage
 └── data/                            # generated locally and gitignored
@@ -672,6 +749,7 @@ These are known boundaries of the current build, not hidden assumptions:
 - **Playground selection:** the issue re-run uses the first Playground link deterministically and reports when more than one exists.
 - **CSE judgment authoring:** the current capture boundary is an explicit CSE-authored JSON file. SupportLoop validates and persists it but does not yet provide an interactive editor or another decided authoring surface.
 - **Semantic evidence limits:** current re-run summaries may not expose enough response content to answer every behavioural question. A CSE can persist `deferred` without forcing a classification.
+- **Response Body remains locked:** the deterministic evidence model and safe-ingestion foundation exist, but Guided Intake cannot collect an external body and no Root Cause Explorer runtime consumes one yet.
 - **Guidance, not drafted reply:** classification-aware relevance consumption constrains Next Best Action and Customer Communication Strategy, but SupportLoop still does not draft or send a customer reply.
 - **`type: improvement` re-runs:** settled. Issue type does not gate Live Re-run eligibility. Improvement issues receive no special exclusion and no special execution path.
 
@@ -683,7 +761,7 @@ The following remain in SupportLoop's product scope but should not be mistaken f
 - API Reference retrieval
 - SDK examples for curl, Python, and JavaScript
 - SerpApi Blog search
-- Root Cause Explorer
+- Root Cause Explorer observable-fact extraction and diagnostic branch machinery
 - Parameter Intelligence
 - Code Review for pasted SDK snippets
 - Investigation Summary
