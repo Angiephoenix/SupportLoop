@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // scripts/verdict.mjs
-// Turns the top match.mjs result into a support verdict: a translation of
-// repository labels into customer-communication guidance. It never predicts
+// Turns persisted repository and Playground relevance evidence into a support
+// verdict and scoped customer-communication guidance. It never predicts
 // engineering decisions, never promises timelines, never declares a
 // duplicate, and never asserts a workaround exists.
 // Usage: node scripts/verdict.mjs "Google Shopping returns duplicate results"
@@ -9,6 +9,7 @@
 
 import { readFile, stat } from 'node:fs/promises';
 import { pathToFileURL } from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
 import {
   buildIndex,
   search,
@@ -50,6 +51,9 @@ import {
   VERDICT_PHASE_RELEVANCE_COMPLETE,
   VERDICT_PHASE_FINALIZED,
 } from './verdict-timeline.mjs';
+import {
+  buildPlaygroundEvidenceRelevanceConsumption,
+} from './playground-evidence-relevance-consumption.mjs';
 
 // ---- Repository-state model -------------------------------------------------------
 //
@@ -614,6 +618,13 @@ function printCommunicationStrategy(strategy) {
   if (strategy.usersNotifiedNote) {
     console.log(strategy.usersNotifiedNote);
   }
+
+  if (strategy.relevanceEffects?.length > 0) {
+    console.log('\nPlayground evidence relevance:');
+    for (const effect of strategy.relevanceEffects) {
+      console.log(`- ${effect.instruction}`);
+    }
+  }
 }
 
 function parseArgs(argv) {
@@ -878,6 +889,89 @@ function relevanceGateInput(relevanceStep) {
   };
 }
 
+function assertPersistedRelevanceEffects(
+  value,
+  label,
+  { required = false } = {}
+) {
+  if (value === undefined) {
+    if (required) {
+      throw new Error(`${label} is required when relevance judgments exist`);
+    }
+    return;
+  }
+  if (!Array.isArray(value)) {
+    throw new Error(`${label} must be an array`);
+  }
+
+  for (const [index, effect] of value.entries()) {
+    if (
+      !effect ||
+      typeof effect !== 'object' ||
+      Array.isArray(effect) ||
+      typeof effect.scope !== 'string' ||
+      typeof effect.instruction !== 'string'
+    ) {
+      throw new Error(`${label}[${index}] is not valid for replay`);
+    }
+  }
+}
+
+function assertExistingNextActionMatchesConsumption(
+  existingNextAction,
+  expectedActions,
+  expectedRelevanceEffects
+) {
+  const actions = existingNextAction.result?.actions;
+  if (
+    !Array.isArray(actions) ||
+    actions.some((action) => typeof action !== 'string')
+  ) {
+    throw new Error(
+      'persisted next_best_action result is not valid for replay'
+    );
+  }
+
+  const relevanceEffects =
+    existingNextAction.result?.relevanceEffects;
+  assertPersistedRelevanceEffects(
+    relevanceEffects,
+    'persisted next_best_action result.relevanceEffects',
+    { required: expectedRelevanceEffects.length > 0 }
+  );
+
+  const comparableEffects = relevanceEffects ?? [];
+  if (!isDeepStrictEqual(comparableEffects, expectedRelevanceEffects)) {
+    throw new Error(
+      'persisted next_best_action relevance effects do not match the persisted relevance judgments'
+    );
+  }
+
+  if (!isDeepStrictEqual(actions, expectedActions)) {
+    throw new Error(
+      'persisted next_best_action actions do not match the relevance-aware downstream output'
+    );
+  }
+
+  return actions;
+}
+
+function nextBestActionReason(relevanceStep) {
+  if (relevanceStep.status === 'completed') {
+    return 'Next actions consumed the persisted scoped Playground relevance judgments together with the repository verdict and verification notes';
+  }
+
+  return 'Next actions were selected from the persisted repository verdict and verification notes after Playground evidence relevance recorded no successful observations';
+}
+
+function customerCommunicationReason(relevanceStep) {
+  if (relevanceStep.status === 'completed') {
+    return 'Customer communication guidance consumed the persisted scoped Playground relevance judgments together with the repository verdict without adding unsupported commitments';
+  }
+
+  return 'Customer communication guidance was derived from the persisted repository verdict after Playground evidence relevance recorded no successful observations, without adding unsupported commitments';
+}
+
 async function appendPersistedDownstreamGuidance(investigationState) {
   const phaseState = assertLegalVerdictTimelinePhase(
     investigationState.artifact
@@ -895,34 +989,40 @@ async function appendPersistedDownstreamGuidance(investigationState) {
     verificationNote,
   } = requirePersistedGuidanceContext(investigationState.artifact);
   const relevanceStep = phaseState.relevanceStep;
-
-  const existingNextAction = investigationState.artifact.timeline[9] ?? null;
-  if (existingNextAction) {
-    const actions = existingNextAction.result?.actions;
-    if (
-      !Array.isArray(actions) ||
-      actions.some((action) => typeof action !== 'string')
-    ) {
-      throw new Error(
-        'persisted next_best_action result is not valid for replay'
-      );
-    }
-    printNextBestAction(actions);
-  } else {
-    const nextActionStartedAt = new Date().toISOString();
-    const actions = buildNextBestActions(
+  const relevanceConsumption =
+    buildPlaygroundEvidenceRelevanceConsumption(
+      investigationState.artifact.timeline,
+      relevanceStep
+    );
+  const expectedNextActions = [
+    ...relevanceConsumption.nextBestActionEffects.map(
+      (effect) => effect.instruction
+    ),
+    ...buildNextBestActions(
       verdict,
       verificationNote,
       stateVerificationNote,
       repositoryState
+    ),
+  ];
+
+  const existingNextAction = investigationState.artifact.timeline[9] ?? null;
+  if (existingNextAction) {
+    const actions = assertExistingNextActionMatchesConsumption(
+      existingNextAction,
+      expectedNextActions,
+      relevanceConsumption.nextBestActionEffects
     );
+    printNextBestAction(actions);
+  } else {
+    const nextActionStartedAt = new Date().toISOString();
+    const actions = expectedNextActions;
     printNextBestAction(actions);
 
     await recordStep(investigationState, {
       id: NEXT_BEST_ACTION_STEP_ID,
       status: 'completed',
-      reason:
-        'Next actions were selected from the persisted repository verdict and verification notes after the Playground evidence relevance checkpoint',
+      reason: nextBestActionReason(relevanceStep),
       startedAt: nextActionStartedAt,
       completedAt: new Date().toISOString(),
       inputs: {
@@ -939,6 +1039,8 @@ async function appendPersistedDownstreamGuidance(investigationState) {
       },
       result: {
         actions,
+        relevanceEffects:
+          relevanceConsumption.nextBestActionEffects,
       },
     });
   }
@@ -957,17 +1059,24 @@ async function appendPersistedDownstreamGuidance(investigationState) {
         'persisted customer_communication_strategy result is not valid for replay'
       );
     }
+    assertPersistedRelevanceEffects(
+      strategy.relevanceEffects,
+      'persisted customer_communication_strategy result.relevanceEffects'
+    );
     printCommunicationStrategy(strategy);
   } else {
     const communicationStartedAt = new Date().toISOString();
-    const strategy = buildCommunicationStrategy(verdict, repositoryState);
+    const strategy = {
+      ...buildCommunicationStrategy(verdict, repositoryState),
+      relevanceEffects:
+        relevanceConsumption.customerCommunicationEffects,
+    };
     printCommunicationStrategy(strategy);
 
     await recordStep(investigationState, {
       id: CUSTOMER_COMMUNICATION_STEP_ID,
       status: 'completed',
-      reason:
-        'Customer communication guidance was derived from the persisted repository verdict after the Playground evidence relevance checkpoint without adding unsupported commitments',
+      reason: customerCommunicationReason(relevanceStep),
       startedAt: communicationStartedAt,
       completedAt: new Date().toISOString(),
       inputs: {

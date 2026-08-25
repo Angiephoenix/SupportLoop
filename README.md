@@ -2,7 +2,7 @@
 
 **Investigation Copilot for Customer Success Engineers**
 
-SupportLoop turns a customer report into a traceable investigation: collect only useful evidence, find relevant repository issues, interpret repository state, re-run reported searches when possible, compare the customer's request with the reported request, capture a CSE-confirmed judgment about executable evidence relevance, and suggest the next support action without pretending the tool knows more than the evidence supports.
+SupportLoop turns a customer report into a traceable investigation: collect only useful evidence, find relevant repository issues, interpret repository state, re-run reported searches when possible, compare the customer's request with the reported request, capture a CSE-confirmed judgment about executable evidence relevance, and use that scoped judgment in the next support action and communication strategy without pretending the tool knows more than the evidence supports.
 
 > It asks only the questions an experienced Customer Success Engineer would ask, and only when the answers can immediately influence the investigation.
 
@@ -164,6 +164,8 @@ Canonical Verdict orchestration recognizes strict ordered Timeline phases:
 
 No-match skip prefixes can be completed without rerunning matching. Gaps, duplicate IDs, reordering, invalid sequence numbers, malformed status mappings, historical relevance insertion, and attempts to resume a finalized artifact are rejected.
 
+If an interrupted relevance-complete artifact already contains Next Best Action, resume recomputes the expected relevance-aware actions and scoped effects from the persisted relevance step. A consistent existing step is preserved exactly before Customer Communication Strategy is appended. Missing or inconsistent relevance effects, or actions that do not match the recomputed output, fail closed without mutating the artifact.
+
 ### Replay evidence
 
 The Timeline stores enough structured evidence to understand how the investigation reached its result without rerunning SupportLoop.
@@ -201,6 +203,8 @@ When the reported and customer requests resolve to the same cache key, SupportLo
 The relevance step stores exactly one assessment per unique successful observation. A shared cache key remains one observation with every reported and customer role preserved. Each role scope receives exactly one CSE-confirmed judgment, and judgments for `reported_request` and `customer_request` may differ.
 
 Judgment provenance includes `decisionSource: cse_confirmed` and `decidedAt`. Every non-null `behaviourUnderReview` carries its own source and reference to either `context.customerDescription` or the matched issue and corpus provenance. Identical observation identity never erases claim provenance.
+
+Next Best Action and Customer Communication Strategy consume every persisted scoped judgment without changing its scope, state, or classification. Each downstream result records a `relevanceEffects` entry for every consumed scope, including the observation reference, judgment state, classification, evidence provenance, and the consumer-specific instruction. The persisted relevance step remains the source of truth.
 
 ## Guided Intake and the evidence contract
 
@@ -394,7 +398,17 @@ Relevance and freshness are orthogonal. A stale cache entry may directly display
 
 SupportLoop does not infer relevance from request equality, response-shape counts, issue type, Match Confidence, repository state, or cache age. It does not extract a behavioural predicate or manufacture `cse_confirmed`, `behaviourUnderReview`, `deferred`, or a classification. The current capture boundary is an explicit CSE-authored JSON submission validated against the persisted Investigation artifact.
 
-The completed relevance step is currently an execution gate for downstream guidance. Next Best Action and Customer Communication Strategy continue to use the persisted repository verdict and verification notes, and they record the relevance step status as their prerequisite. They do not transform a scoped relevance judgment into a broader customer-facing reproduction claim.
+After that judgment is persisted, the two existing downstream consumers apply the frozen scope-preserving effects:
+
+- customer-scoped direct evidence may describe only the exact observed behaviour for that request and recorded retrieval time, never that the customer's issue was reproduced;
+- reported-scoped direct evidence remains limited to the issue-attached request and never transfers to the customer request;
+- relevant baseline evidence directs the CSE to the remaining behavioural check and never becomes a reproduction claim;
+- non-material executable context is explicitly excluded from evidence supporting the behaviour;
+- deferred observations cannot support behavioural claims until sufficient semantic evidence exists;
+- stale direct evidence is retrieval-time scoped and requires a fresh check before a current-behaviour claim;
+- committed fixtures remain test or demo provenance and cannot support customer-facing empirical reproduction language.
+
+This consumption does not reclassify an observation, merge scopes, or create new evidence. A direct judgment paired with fixture provenance fails closed even if an artifact was altered outside the approved submission and persistence path.
 
 ## Corpus and analysis tooling
 
@@ -532,7 +546,7 @@ node scripts/verdict.mjs \
   --resume
 ```
 
-Resume loads the persisted Timeline, validates its exact ordered phase, validates the completed relevance result through the shared Slice 1 contract, and appends only Next Best Action and Customer Communication Strategy. It never reruns matching, repository-state interpretation, Match Confidence, SerpApi, either re-run, request comparison, or response comparison. A finalized artifact rejects another resume before any append.
+Resume loads the persisted Timeline, validates its exact ordered phase, validates the completed relevance result through the shared Slice 1 contract, consumes each scoped relevance judgment, and appends only Next Best Action and Customer Communication Strategy. It never reruns matching, repository-state interpretation, Match Confidence, SerpApi, either re-run, request comparison, or response comparison. A finalized artifact rejects another resume before any append.
 
 The repository ignores `.env.local`. Never commit API keys.
 
@@ -582,10 +596,11 @@ Run it with `SERPAPI_KEY` explicitly removed from the process environment:
 ```bash
 env -u SERPAPI_KEY node --test \
   tests/verdict-timeline.test.mjs \
-  tests/verdict-lifecycle.test.mjs
+  tests/verdict-lifecycle.test.mjs \
+  tests/playground-evidence-relevance-consumption.test.mjs
 ```
 
-The lifecycle suite does not require `data/issues.json`, a committed re-run fixture, a local cache entry, or an API key. A successful resume therefore demonstrates that Verdict consumed the persisted Timeline checkpoint rather than rerunning matching or evidence collection.
+The lifecycle suite does not require `data/issues.json`, a committed re-run fixture, a local cache entry, or an API key. A successful resume therefore demonstrates that Verdict consumed the persisted Timeline checkpoint rather than rerunning matching or evidence collection. It also covers exact preservation of a valid partial Next Best Action and fail-closed rejection of missing or inconsistent partial consumption. The pure-consumer suite covers every frozen classification and judgment state, both scopes, same-cache role preservation, distinct-observation preservation, stale direct evidence, and fixture restrictions.
 
 ## Repository layout
 
@@ -601,6 +616,7 @@ SupportLoop/
 │   ├── investigation.mjs
 │   ├── match.mjs
 │   ├── playground-evidence-relevance.mjs
+│   ├── playground-evidence-relevance-consumption.mjs
 │   ├── playground-evidence-relevance-submission.mjs
 │   ├── playground-evidence-relevance-persistence.mjs
 │   ├── rerun.mjs
@@ -609,6 +625,7 @@ SupportLoop/
 ├── tests/
 │   ├── support/
 │   │   └── verdict-fixtures.mjs    # synthetic persisted artifact builders
+│   ├── playground-evidence-relevance-consumption.test.mjs
 │   ├── verdict-lifecycle.test.mjs  # validate, persist, resume CLI coverage
 │   └── verdict-timeline.test.mjs   # strict phase and malformed-prefix coverage
 └── data/                            # generated locally and gitignored
@@ -655,7 +672,7 @@ These are known boundaries of the current build, not hidden assumptions:
 - **Playground selection:** the issue re-run uses the first Playground link deterministically and reports when more than one exists.
 - **CSE judgment authoring:** the current capture boundary is an explicit CSE-authored JSON file. SupportLoop validates and persists it but does not yet provide an interactive editor or another decided authoring surface.
 - **Semantic evidence limits:** current re-run summaries may not expose enough response content to answer every behavioural question. A CSE can persist `deferred` without forcing a classification.
-- **Downstream relevance use:** the validated relevance step currently gates Next Best Action and Customer Communication Strategy. Existing downstream guidance remains repository-based and does not yet add classification-specific actions or phrasing.
+- **Guidance, not drafted reply:** classification-aware relevance consumption constrains Next Best Action and Customer Communication Strategy, but SupportLoop still does not draft or send a customer reply.
 - **`type: improvement` re-runs:** settled. Issue type does not gate Live Re-run eligibility. Improvement issues receive no special exclusion and no special execution path.
 
 ## Planned, not yet implemented
@@ -680,7 +697,7 @@ Deferred beyond the first release:
 - Learning Center
 - Playground Builder
 
-The next near-term engineering step is classification-aware, scope-preserving consumption of persisted Playground relevance judgments by Next Best Action and Customer Communication Strategy. Until then, relevance remains an execution gate only. Response Body remains locked until Root Cause Explorer has a live consumer for it.
+Persisted Playground relevance judgments now have classification-aware, scope-preserving consumers in Next Best Action and Customer Communication Strategy. Response Body remains locked until Root Cause Explorer has a live consumer for it.
 
 ---
 

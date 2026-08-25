@@ -22,6 +22,13 @@ import {
   VERDICT_PHASE_RELEVANCE_COMPLETE,
 } from '../scripts/verdict-timeline.mjs';
 import {
+  CLASSIFICATION_DIRECT_REPRODUCTION,
+  CLASSIFICATION_NON_MATERIAL_CONTEXT,
+  CLASSIFICATION_RELEVANT_BASELINE,
+  SCOPE_CUSTOMER_REQUEST,
+  SCOPE_REPORTED_REQUEST,
+} from '../scripts/playground-evidence-relevance.mjs';
+import {
   clone,
   guidedIntakeStep,
   makeArtifact,
@@ -103,7 +110,7 @@ async function assertPathAbsent(filePath) {
 
 async function makeTempCase(t, name) {
   const directory = await mkdtemp(
-    path.join(tmpdir(), `supportloop-slice-5-${name}-`)
+    path.join(tmpdir(), `supportloop-slice-6-${name}-`)
   );
   t.after(async () => {
     await rm(directory, { recursive: true, force: true });
@@ -114,6 +121,58 @@ async function makeTempCase(t, name) {
     investigationPath: path.join(directory, 'investigation.json'),
     submissionPath: path.join(directory, 'submission.json'),
   };
+}
+
+function makeMixedScopeSubmission(checkpoint) {
+  const submission = makeSubmission(checkpoint);
+  const assessment = submission.result.assessments[0];
+  const customerJudgment = assessment.judgments.find((judgment) =>
+    judgment.scopes.includes(SCOPE_CUSTOMER_REQUEST)
+  );
+  customerJudgment.classification = CLASSIFICATION_DIRECT_REPRODUCTION;
+  customerJudgment.observedBehaviour =
+    'Duplicate result positions appeared across the customer request pages.';
+  return submission;
+}
+
+async function createProductionPartialNextAction({
+  workingDirectory,
+  investigationPath,
+  submissionPath,
+}) {
+  const checkpoint = makeMatchedCheckpoint();
+  const submission = makeMixedScopeSubmission(checkpoint);
+  await writeJson(investigationPath, checkpoint);
+  await writeJson(submissionPath, submission);
+
+  const persistence = runCli(
+    'playground-evidence-relevance-persistence.mjs',
+    [
+      '--investigation',
+      investigationPath,
+      '--submission',
+      submissionPath,
+    ],
+    { cwd: workingDirectory }
+  );
+  assertSucceeded(persistence);
+
+  const firstResume = runCli(
+    'verdict.mjs',
+    ['--investigation', investigationPath, '--resume'],
+    { cwd: workingDirectory }
+  );
+  assertSucceeded(firstResume);
+
+  const partial = await readJson(investigationPath);
+  const removedCommunication = partial.timeline.pop();
+  assert.equal(
+    removedCommunication.id,
+    'customer_communication_strategy'
+  );
+  assert.equal(partial.timeline.at(-1).id, 'next_best_action');
+  await writeJson(investigationPath, partial);
+  return partial;
 }
 
 test('an awaiting-relevance Verdict invocation pauses without mutating the artifact', async (t) => {
@@ -265,6 +324,25 @@ test('validate, persist, and resume is read-only then exactly-once and replay-on
       status: 'completed',
     }
   );
+  assert.equal(finalized.timeline[9].result.relevanceEffects.length, 2);
+  assert.ok(
+    finalized.timeline[9].result.relevanceEffects.every(
+      (effect) =>
+        effect.judgmentState === 'deferred' &&
+        effect.classification === null &&
+        /Do not rely on/.test(effect.instruction)
+    )
+  );
+  assert.equal(finalized.timeline[10].result.relevanceEffects.length, 2);
+  assert.ok(
+    finalized.timeline[10].result.relevanceEffects.every(
+      (effect) =>
+        effect.judgmentState === 'deferred' &&
+        /Do not make a customer-facing behavioural claim/.test(
+          effect.instruction
+        )
+    )
+  );
   await assertPathAbsent(path.join(workingDirectory, 'data'));
 
   const beforeSecondResume = await readFile(investigationPath, 'utf8');
@@ -281,6 +359,177 @@ test('validate, persist, and resume is read-only then exactly-once and replay-on
   assert.equal(await readFile(investigationPath, 'utf8'), beforeSecondResume);
   await assertPathAbsent(path.join(workingDirectory, 'data'));
 });
+
+test('persisted mixed-scope classifications drive both downstream CLI consumers', async (t) => {
+  const {
+    workingDirectory,
+    investigationPath,
+    submissionPath,
+  } = await makeTempCase(t, 'classification-consumption');
+  const checkpoint = makeMatchedCheckpoint();
+  const submission = makeMixedScopeSubmission(checkpoint);
+
+  await writeJson(investigationPath, checkpoint);
+  await writeJson(submissionPath, submission);
+  await assertPathAbsent(path.join(workingDirectory, 'data'));
+
+  const persistence = runCli(
+    'playground-evidence-relevance-persistence.mjs',
+    [
+      '--investigation',
+      investigationPath,
+      '--submission',
+      submissionPath,
+    ],
+    { cwd: workingDirectory }
+  );
+  assertSucceeded(persistence);
+
+  const resume = runCli(
+    'verdict.mjs',
+    ['--investigation', investigationPath, '--resume'],
+    { cwd: workingDirectory }
+  );
+  assertSucceeded(resume);
+  assert.match(resume.stdout, /Playground evidence relevance:/);
+  assert.match(
+    resume.stdout,
+    /Do not broaden it to a claim that the customer's issue was reproduced/
+  );
+  assert.match(
+    resume.stdout,
+    /Complete the remaining behavioural check for the reported request attached to issue #4100/
+  );
+
+  const finalized = await readJson(investigationPath);
+  const nextEffects = finalized.timeline[9].result.relevanceEffects;
+  const communicationEffects =
+    finalized.timeline[10].result.relevanceEffects;
+  assert.deepEqual(
+    nextEffects.map((effect) => [effect.scope, effect.classification]),
+    [
+      [SCOPE_REPORTED_REQUEST, CLASSIFICATION_RELEVANT_BASELINE],
+      [SCOPE_CUSTOMER_REQUEST, CLASSIFICATION_DIRECT_REPRODUCTION],
+    ]
+  );
+  assert.deepEqual(
+    communicationEffects.map((effect) => [
+      effect.scope,
+      effect.classification,
+    ]),
+    [
+      [SCOPE_REPORTED_REQUEST, CLASSIFICATION_RELEVANT_BASELINE],
+      [SCOPE_CUSTOMER_REQUEST, CLASSIFICATION_DIRECT_REPRODUCTION],
+    ]
+  );
+  assert.match(
+    communicationEffects[0].instruction,
+    /remaining behavioural check is still required/
+  );
+  assert.match(
+    communicationEffects[1].instruction,
+    /Keep the statement limited to that request and time/
+  );
+  await assertPathAbsent(path.join(workingDirectory, 'data'));
+});
+
+test('a valid partial Next Best Action is preserved exactly while resume appends only Customer Communication', async (t) => {
+  const paths = await makeTempCase(t, 'valid-partial-next-action');
+  const partial = await createProductionPartialNextAction(paths);
+  await assertPathAbsent(path.join(paths.workingDirectory, 'data'));
+  const preservedPrefix = clone(partial.timeline);
+  const preservedNextAction = clone(partial.timeline[9]);
+
+  const resume = runCli(
+    'verdict.mjs',
+    ['--investigation', paths.investigationPath, '--resume'],
+    { cwd: paths.workingDirectory }
+  );
+
+  assertSucceeded(resume);
+  const finalized = await readJson(paths.investigationPath);
+  assert.deepEqual(finalized.timeline.slice(0, 10), preservedPrefix);
+  assert.deepEqual(finalized.timeline[9], preservedNextAction);
+  assert.equal(finalized.timeline.length, 11);
+  assert.equal(
+    finalized.timeline[10].id,
+    'customer_communication_strategy'
+  );
+  assert.equal(
+    assertLegalVerdictTimelinePhase(finalized).phase,
+    VERDICT_PHASE_FINALIZED
+  );
+  await assertPathAbsent(path.join(paths.workingDirectory, 'data'));
+});
+
+const partialNextActionTamperingCases = [
+  {
+    name: 'missing relevance effects',
+    mutate(partial) {
+      delete partial.timeline[9].result.relevanceEffects;
+    },
+    error:
+      /result\.relevanceEffects is required when relevance judgments exist/,
+  },
+  {
+    name: 'empty relevance effects',
+    mutate(partial) {
+      partial.timeline[9].result.relevanceEffects = [];
+    },
+    error: /relevance effects do not match the persisted relevance judgments/,
+  },
+  {
+    name: 'wrong-scope relevance effects',
+    mutate(partial) {
+      partial.timeline[9].result.relevanceEffects[0].scope =
+        SCOPE_CUSTOMER_REQUEST;
+    },
+    error: /relevance effects do not match the persisted relevance judgments/,
+  },
+  {
+    name: 'wrong-classification relevance effects',
+    mutate(partial) {
+      partial.timeline[9].result.relevanceEffects[0].classification =
+        CLASSIFICATION_NON_MATERIAL_CONTEXT;
+    },
+    error: /relevance effects do not match the persisted relevance judgments/,
+  },
+  {
+    name: 'repository-only actions',
+    mutate(partial) {
+      const result = partial.timeline[9].result;
+      result.actions = result.actions.slice(result.relevanceEffects.length);
+    },
+    error: /actions do not match the relevance-aware downstream output/,
+  },
+];
+
+for (const tamperingCase of partialNextActionTamperingCases) {
+  test(`resume rejects ${tamperingCase.name} in a partial Next Best Action without mutation`, async (t) => {
+    const paths = await makeTempCase(
+      t,
+      `tampered-partial-${tamperingCase.name.replaceAll(' ', '-')}`
+    );
+    const partial = await createProductionPartialNextAction(paths);
+    tamperingCase.mutate(partial);
+    await writeJson(paths.investigationPath, partial);
+    await assertPathAbsent(path.join(paths.workingDirectory, 'data'));
+    const beforeResume = await readFile(paths.investigationPath, 'utf8');
+
+    const resume = runCli(
+      'verdict.mjs',
+      ['--investigation', paths.investigationPath, '--resume'],
+      { cwd: paths.workingDirectory }
+    );
+
+    assertFailed(resume, tamperingCase.error);
+    assert.equal(
+      await readFile(paths.investigationPath, 'utf8'),
+      beforeResume
+    );
+    await assertPathAbsent(path.join(paths.workingDirectory, 'data'));
+  });
+}
 
 for (const rerunState of [
   STATE_NO_SEARCH,
@@ -317,6 +566,22 @@ for (const rerunState of [
     assert.equal(
       finalized.timeline[8].reason,
       NO_EXECUTABLE_OBSERVATIONS_REASON
+    );
+    assert.equal(
+      finalized.timeline[9].reason,
+      'Next actions were selected from the persisted repository verdict and verification notes after Playground evidence relevance recorded no successful observations'
+    );
+    assert.equal(
+      finalized.timeline[10].reason,
+      'Customer communication guidance was derived from the persisted repository verdict after Playground evidence relevance recorded no successful observations, without adding unsupported commitments'
+    );
+    assert.doesNotMatch(
+      finalized.timeline[9].reason,
+      /consumed the persisted scoped Playground relevance judgments/
+    );
+    assert.doesNotMatch(
+      finalized.timeline[10].reason,
+      /consumed the persisted scoped Playground relevance judgments/
     );
     assert.equal(
       assertLegalVerdictTimelinePhase(finalized).phase,
