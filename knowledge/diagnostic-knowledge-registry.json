@@ -1,0 +1,14 @@
+{
+  "schemaVersion": 1,
+  "kind": "repository_diagnostic_knowledge_registry",
+  "registryId": "supportloop_repository_diagnostic_knowledge",
+  "registryVersion": "1",
+  "governance": {
+    "policyVersion": "1",
+    "approvers": [],
+    "sources": []
+  },
+  "records": [],
+  "lifecycle": [],
+  "registryContentSha256": "8191478c3cebaa20c9db89f5c72f9116396b7704653591f3b574ca0a0c292921"
+}
