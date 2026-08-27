@@ -48,7 +48,8 @@ flowchart TD
   K --> M[Next Best Action]
   L --> M
   M --> N[Customer Communication Strategy]
-  N --> O[Finalized Investigation Timeline]
+  N --> O[Root Cause Explorer]
+  O --> P[Finalized Investigation Timeline]
 ```
 
 The current decision logic is deliberately deterministic. A model does not choose intake questions, repository-state meanings, re-run eligibility, confidence tiers, Timeline statuses, or the next support action.
@@ -64,6 +65,8 @@ intake.mjs
        -> submission validation
        -> validated Timeline persistence
        -> verdict.mjs --investigation <path> --resume
+  -> Root Cause Explorer consumes already-owned re-run Response Body evidence
+     and repository-governed diagnostic knowledge
   -> same JSON artifact updated after each step
 ```
 
@@ -77,12 +80,15 @@ The top-level v1 shape is deliberately small:
 
 ```text
 schemaVersion
+timelineContractVersion
 investigation
 context
 timeline
 ```
 
 No speculative top-level artifact families are added before they have a live consumer.
+
+New investigations persist `timelineContractVersion: 2`, which makes Root Cause Explorer the twelfth canonical step. An artifact with no Timeline contract marker, or an explicit version `1`, retains the legacy 11-step contract. A complete legacy matched or no-match Timeline remains finalized. Ordinary Verdict resume and Root Cause Explorer recovery cannot append later capability to it. Any future migration or fresh re-analysis of a legacy investigation requires a separate explicit operation.
 
 ### Investigation identity and persistence
 
@@ -116,7 +122,7 @@ Locked evidence categories are not added to current context as empty future fiel
 
 ### Response Body evidence foundation
 
-Response Body remains locked in Guided Intake. The current build has no CLI that accepts an external body and no Timeline step that persists one. Slice 8 added the deterministic evidence model and safe-ingestion foundation. Slice 9 added an isolated deterministic Root Cause Explorer consumer for already trusted Response Body evidence. Slice 10 adds repository governance for diagnostic knowledge, but neither slice wires Root Cause Explorer into Guided Intake, Verdict, or the canonical Timeline.
+Response Body remains locked in Guided Intake. The current build has no CLI that accepts or persists an external body. Slice 8 added the deterministic evidence model and safe-ingestion foundation. Slice 9 added the deterministic Root Cause Explorer consumer. Slice 10 added repository governance for diagnostic knowledge. Slice 11 now orchestrates that consumer in the canonical Timeline, but only for response bodies already owned by successful re-run steps.
 
 Existing successful re-run bodies remain owned by their response-owning Timeline step. The Response Body evidence model references them through:
 
@@ -201,7 +207,7 @@ trusted Response Body evidence
   -> branches_identified or insufficient_diagnostic_evidence
 ```
 
-`scripts/root-cause-explorer.mjs` is a pure consumer module. It has no CLI entry point, performs no write, and appends no Timeline step. Existing re-run bodies are still referenced by their response-owning Timeline step and cache key. External bodies can be consumed only after the Slice 8 safe-ingestion function has produced a strict in-memory evidence value; Guided Intake still cannot collect or persist one.
+`scripts/root-cause-explorer.mjs` remains a pure consumer module. It has no CLI entry point, performs no write, and appends no Timeline step. `scripts/root-cause-explorer-lifecycle.mjs` is the separate canonical persistence and replay boundary, and `scripts/root-cause-explorer-cli.mjs` recovers an interrupted Root Cause Explorer prefix or validates a finalized historical step. Existing re-run bodies are still referenced by their response-owning Timeline step and cache key. External bodies can be consumed by the isolated pure module only after the Slice 8 safe-ingestion function has produced a strict in-memory evidence value; the live lifecycle accepts no external evidence and Guided Intake still cannot collect or persist one.
 
 Observable fact rules contain only a `factId` and one Response Body locator. The consumer resolves the locator itself and records the exact persisted value plus:
 
@@ -223,11 +229,17 @@ Diagnostic knowledge is supplied separately from Response Body evidence. Every a
 - an approval content SHA-256 that binds the normalized source, fact rules, branch rules, and check rules to that approval;
 - fact rules, branch rules, and optional bounded check rules.
 
-The consumer validates the schema and internal content/digest consistency of supplied approval records. It does not itself establish that the named approver is authorized, that the cited source is trusted by the repository, or that the record was admitted through a governed workflow. Slice 10 establishes those trust decisions separately through the repository-owned registry described below. Future live orchestration must load knowledge through that fixed registry boundary rather than accepting caller-supplied approval objects. A branch requires at least one fact condition, every condition must reference a fact rule in the same supplied record, and every condition must match the resolved response fact. The result cites both the fact IDs and diagnostic knowledge IDs that support each branch.
+The consumer validates the schema and internal content/digest consistency of supplied approval records. It does not itself establish that the named approver is authorized, that the cited source is trusted by the repository, or that the record was admitted through a governed workflow. Slice 10 establishes those trust decisions separately through the repository-owned registry described below. Canonical live orchestration loads knowledge through that fixed registry boundary rather than accepting caller-supplied approval objects. A branch requires at least one fact condition, every condition must reference a fact rule in the same supplied record, and every condition must match the resolved response fact. The result cites both the fact IDs and diagnostic knowledge IDs that support each branch.
 
 A check must identify named branches from its supplied knowledge record. Without a real branch-relevant evidence gap, it is emitted only to distinguish at least two named branches that are all open. With a real gap, a bounded check may be emitted when the gap is explicitly cited and is required by a named branch, even if that missing fact prevents the branch from opening. Every unopened named branch must otherwise have all of its resolved conditions match and be blocked by a declared actual fact gap. A resolved, nonexistent, or unrelated gap cannot justify the check. `insufficient_diagnostic_evidence` can therefore contain bounded gap-closing checks while still containing no manufactured branch. This keeps the result diagnostic and prevents the check machinery from becoming generic troubleshooting, workaround, or resolution generation.
 
-Replay validation takes the original Response Body evidence, the Timeline when the body is a re-run reference, and the approved knowledge records. It recomputes the complete result and rejects changes to facts, gaps, branches, checks, knowledge provenance, outcomes, or claim boundaries.
+Replay validation takes the original Response Body evidence, the Timeline when the body is a re-run reference, and the approved knowledge records. It recomputes the complete result and rejects changes to facts, gaps, branches, checks, knowledge provenance, outcomes, or claim boundaries. Slice 11 persists the complete reference-only Response Body evidence value, including the owning step, cache key, persisted representation digest, byte count, and response provenance. The body itself remains owned by the re-run step and is not copied.
+
+New canonical Root Cause Explorer execution loads only active records from the fixed Slice 10 registry. The Timeline step records the fixed registry identity, the active-at-execution selection basis, and each exact selected knowledge ID, version, and approval digest. An empty selection is recorded as an empty selection and produces no guessed branch. Historical replay resolves only those persisted exact versions through the fixed exact-version registry boundary. A now-retired or revoked version remains usable for integrity verification with its current terminal state visible, but it is not reactivated or made eligible for new exploration. A higher current version is never substituted.
+
+The Timeline step does not claim to preserve an integrity-validated whole-registry snapshot. Registry version, policy version, and whole-registry content digest are deliberately not persisted as replay-validated provenance because the repository does not yet retain an immutable registry history that could verify them later. New-run loading still verifies the current fixed registry through Slice 10. Replay integrity is intentionally narrower: it verifies the exact response evidence, exact selected knowledge versions and approval digests, and the recomputed Root Cause Explorer result.
+
+Replay is read-only. It does not call SerpApi, rerun a historical request, collect or ingest another body, append another step, or use knowledge added after the original execution. Deterministic fact extraction is recomputed from the already persisted response owner only as the required integrity check for the persisted result. An investigation originally executed with zero approved knowledge therefore replays with zero knowledge even if the registry later gains active records. Fresh re-analysis is outside the current contract.
 
 Every result carries a fixed exploration-only claim boundary. Root Cause Explorer does not establish current behavior, reproduction, fault, semantic correctness, a defect, a workaround, or a resolution commitment. Fixture and stale-cache provenance remains visible and never becomes stronger customer evidence. The CSE still determines the root cause. Any future persisted CSE-confirmed root-cause judgment requires a separate explicit contract.
 
@@ -265,7 +277,7 @@ Changing the selected branch template changes the compiled knowledge and therefo
 
 The compiler rejects unknown authoring fields. A fact-gap check must cite a fact required by its named branch. A response-completeness check must cite only the established source-completeness gap. The existing Slice 9 consumer still decides whether a real resolved gap or open-branch discrimination makes a compiled check executable.
 
-The exported in-memory compiler and exact-version review helper exist for deterministic authoring checks and tests. Passing an object to either does not establish repository trust. Future new-run orchestration must call `loadRepositoryDiagnosticKnowledgeRegistry()`, which reads only the fixed committed JSON file and returns active records after verifying every approval digest plus the whole-registry digest. Future historical replay must call `resolveRepositoryDiagnosticKnowledgeVersion()` for the exact persisted identity; it uses the same fixed registry and trust checks but can return a terminal record only with its current lifecycle state attached.
+The exported in-memory compiler and exact-version review helper exist for deterministic authoring checks and tests. Passing an object to either does not establish repository trust. Canonical new-run orchestration calls `loadRepositoryDiagnosticKnowledgeRegistry()`, which reads only the fixed committed JSON file and returns active records after verifying every approval digest plus the whole-registry digest. Historical replay calls `resolveRepositoryDiagnosticKnowledgeVersion()` for each exact persisted identity; it uses the same fixed registry and trust checks but can return a terminal record only with its current lifecycle state attached.
 
 For an `approved_rule` source, the trusted loader also resolves its `repo://knowledge/sources/...` reference beneath the fixed `knowledge/sources/` root. It rejects a missing path, directory, symbolic link, root escape, or any file whose actual byte SHA-256 differs from `source.sha256`. Repository-owned source trust therefore includes deterministic verification of the committed source bytes.
 
@@ -296,7 +308,7 @@ A re-run step can therefore be Timeline `completed` while its nested domain outc
 
 Every skipped or failed step carries a reason.
 
-The current Stage 1 Timeline is:
+The current Stage 1 Timeline for newly created version 2 investigations is:
 
 1. `guided_intake`
 2. `issue_matching`
@@ -309,6 +321,7 @@ The current Stage 1 Timeline is:
 9. `playground_evidence_relevance`
 10. `next_best_action`
 11. `customer_communication_strategy`
+12. `root_cause_explorer`
 
 If Issue Matching finds no candidate above the evidence floor, `issue_matching` is still `completed`, because the matcher did its job. Every downstream Stage 1 step is then persisted as `skipped` with the reason that no issue matched above the evidence floor.
 
@@ -321,11 +334,16 @@ Canonical Verdict orchestration recognizes strict ordered Timeline phases:
 - fresh evidence collection: only completed `guided_intake` is present;
 - awaiting relevance: comparisons are complete and successful observations require judgment;
 - relevance complete: a valid completed judgment step is present, or a factual zero-observation skip is ready to continue;
-- finalized: all 11 canonical steps are present exactly once.
+- awaiting Root Cause Explorer: a version 2 investigation has the complete 11-step Verdict prefix and only canonical Root Cause Explorer work remains;
+- finalized: all 12 version 2 canonical steps are present exactly once, or all 11 legacy canonical steps are present exactly once.
 
 No-match skip prefixes can be completed without rerunning matching. Gaps, duplicate IDs, reordering, invalid sequence numbers, malformed status mappings, historical relevance insertion, and attempts to resume a finalized artifact are rejected.
 
 If an interrupted relevance-complete artifact already contains Next Best Action, resume recomputes the expected relevance-aware actions and scoped effects from the persisted relevance step. A consistent existing step is preserved exactly before Customer Communication Strategy is appended. Missing or inconsistent relevance effects, or actions that do not match the recomputed output, fail closed without mutating the artifact.
+
+After Customer Communication Strategy, Verdict runs Root Cause Explorer automatically. One completed step contains exactly one exploration for each distinct response-owning re-run body. Same-cache request roles preserve one shared response identity; distinct cache keys remain distinct. If no successful re-run body exists, the step is factually `skipped`. If a body exists but the active registry is empty, the step is `completed` with the successful semantic outcome `insufficient_diagnostic_evidence`.
+
+The Root Cause Explorer persistence boundary calls the shared Verdict phase validator before any write and accepts only the exact legal version 2 `awaiting_root_cause_explorer` checkpoint. `scripts/root-cause-explorer-cli.mjs` can append only the missing twelfth step after a genuine version 2 interruption. A legacy 11-step artifact is already finalized and cannot acquire Root Cause Explorer through ordinary recovery. On a version 2 finalized artifact, `--replay` validates the exact persisted evidence and selected knowledge meaning without writing the artifact. A second execution without replay is rejected.
 
 ### Replay evidence
 
@@ -707,7 +725,24 @@ node scripts/verdict.mjs \
   --resume
 ```
 
-Resume loads the persisted Timeline, validates its exact ordered phase, validates the completed relevance result through the shared Slice 1 contract, consumes each scoped relevance judgment, and appends only Next Best Action and Customer Communication Strategy. It never reruns matching, repository-state interpretation, Match Confidence, SerpApi, either re-run, request comparison, or response comparison. A finalized artifact rejects another resume before any append.
+Resume loads the persisted Timeline, validates its exact ordered phase, validates the completed relevance result through the shared Slice 1 contract, consumes each scoped relevance judgment, appends Next Best Action and Customer Communication Strategy, then executes Root Cause Explorer against already-owned re-run bodies and the fixed diagnostic knowledge registry. It never reruns matching, repository-state interpretation, Match Confidence, SerpApi, either re-run, request comparison, or response comparison. A finalized artifact rejects another resume before any append.
+
+If execution was interrupted after Customer Communication Strategy but before Root Cause Explorer, recover only the missing canonical step:
+
+```bash
+env -u SERPAPI_KEY node scripts/root-cause-explorer-cli.mjs \
+  --investigation 'data/investigations/<id>.json'
+```
+
+Validate a finalized historical Root Cause Explorer result read-only:
+
+```bash
+env -u SERPAPI_KEY node scripts/root-cause-explorer-cli.mjs \
+  --investigation 'data/investigations/<id>.json' \
+  --replay
+```
+
+Replay uses the persisted Response Body evidence references and exact selected knowledge versions from the Root Cause Explorer step. It does not use newly active knowledge to improve an old result. Legacy finalized investigations have no persisted Root Cause Explorer result to replay and are not silently upgraded.
 
 The repository ignores `.env.local`. Never commit API keys.
 
@@ -761,10 +796,11 @@ env -u SERPAPI_KEY node --test \
   tests/playground-evidence-relevance-consumption.test.mjs \
   tests/response-body-evidence.test.mjs \
   tests/root-cause-explorer.test.mjs \
+  tests/root-cause-explorer-lifecycle.test.mjs \
   tests/diagnostic-knowledge-registry.test.mjs
 ```
 
-The lifecycle suite does not require `data/issues.json`, a committed re-run fixture, a local cache entry, or an API key. A successful resume therefore demonstrates that Verdict consumed the persisted Timeline checkpoint rather than rerunning matching or evidence collection. It also covers exact preservation of a valid partial Next Best Action and fail-closed rejection of missing or inconsistent partial consumption. The Playground relevance consumer suite covers every frozen classification and judgment state, both scopes, same-cache role preservation, distinct-observation preservation, stale direct evidence, and fixture restrictions. The Response Body evidence suite covers the locked Intake boundary, provenance, existing re-run reference reuse, JSON and non-JSON locators, sanitization, invalid UTF-8, exact byte limits, source truncation provenance, and inert treatment of embedded content. The Root Cause Explorer suite covers real locator resolution, exact JSON lexemes, non-JSON ranges, redaction and truncation gaps, approved diagnostic knowledge, bounded checks, replay validation, re-run identity, and the successful insufficient-evidence outcome. The diagnostic knowledge registry suite covers fixed-path loading from an isolated working directory, authorization and trust windows, deterministic repository-source byte verification, external-source non-fetch behavior, approval binding for bounded branch and binding-neutral check templates, terminal lifecycle decisions, exact historical version resolution without reactivation or version substitution, whole-registry integrity, and opaque identities.
+The lifecycle suites do not require `data/issues.json`, a committed re-run fixture, a local cache entry, or an API key. A successful resume therefore demonstrates that Verdict consumed the persisted Timeline checkpoint rather than rerunning matching or evidence collection. Coverage includes exact preservation of a valid partial Next Best Action, fail-closed rejection of missing or inconsistent partial consumption, automatic Root Cause Explorer persistence, genuine version 2 interrupted-prefix recovery, legacy matched and no-match finalization without implicit upgrade, direct persistence rejection of malformed prefixes, read-only replay from an isolated working directory, exact response identity, same-cache deduplication, distinct response preservation, factual no-body skips, result and evidence tampering, deliberately narrowed registry-selection provenance, zero-knowledge non-upgrade, and retired or revoked exact-version replay without reactivation. The Playground relevance consumer suite covers every frozen classification and judgment state, both scopes, same-cache role preservation, distinct-observation preservation, stale direct evidence, and fixture restrictions. The Response Body evidence suite covers the locked Intake boundary, provenance, existing re-run reference reuse, JSON and non-JSON locators, sanitization, invalid UTF-8, exact byte limits, source truncation provenance, and inert treatment of embedded content. The Root Cause Explorer consumer suite covers real locator resolution, exact JSON lexemes, non-JSON ranges, redaction and truncation gaps, approved diagnostic knowledge, bounded checks, replay validation, re-run identity, and the successful insufficient-evidence outcome. The diagnostic knowledge registry suite covers fixed-path loading from an isolated working directory, authorization and trust windows, deterministic repository-source byte verification, external-source non-fetch behavior, approval binding for bounded branch and binding-neutral check templates, terminal lifecycle decisions, exact historical version resolution without reactivation or version substitution, whole-registry integrity, and opaque identities.
 
 ## Repository layout
 
@@ -788,6 +824,8 @@ SupportLoop/
 │   ├── playground-evidence-relevance-persistence.mjs
 │   ├── rerun.mjs
 │   ├── response-body-evidence.mjs
+│   ├── root-cause-explorer-cli.mjs
+│   ├── root-cause-explorer-lifecycle.mjs
 │   ├── root-cause-explorer.mjs
 │   ├── verdict-timeline.mjs
 │   └── verdict.mjs
@@ -797,6 +835,7 @@ SupportLoop/
 │   ├── diagnostic-knowledge-registry.test.mjs
 │   ├── playground-evidence-relevance-consumption.test.mjs
 │   ├── response-body-evidence.test.mjs
+│   ├── root-cause-explorer-lifecycle.test.mjs
 │   ├── root-cause-explorer.test.mjs
 │   ├── verdict-lifecycle.test.mjs  # validate, persist, resume CLI coverage
 │   └── verdict-timeline.test.mjs   # strict phase and malformed-prefix coverage
@@ -844,9 +883,9 @@ These are known boundaries of the current build, not hidden assumptions:
 - **Playground selection:** the issue re-run uses the first Playground link deterministically and reports when more than one exists.
 - **CSE judgment authoring:** the current capture boundary is an explicit CSE-authored JSON file. SupportLoop validates and persists it but does not yet provide an interactive editor or another decided authoring surface.
 - **Semantic evidence limits:** current re-run summaries may not expose enough response content to answer every behavioural question. A CSE can persist `deferred` without forcing a classification.
-- **Response Body remains locked:** the deterministic evidence model, safe-ingestion foundation, and isolated Root Cause Explorer consumer exist, but Guided Intake cannot collect an external body and the canonical Timeline does not orchestrate or persist Root Cause Explorer yet.
+- **Response Body remains locked:** the deterministic evidence model, safe-ingestion foundation, and canonical Root Cause Explorer lifecycle exist, but Guided Intake cannot collect or persist an external body. The live lifecycle accepts only bodies already owned by re-run Timeline steps.
 - **Diagnostic registry is initially empty:** the repository-owned trust boundary exists, but no approver, source, or diagnostic rule is active yet. Adding the first approved rule requires separate repository review.
-- **Empty-registry orchestration is lifecycle proof only:** canonical Root Cause Explorer orchestration against the empty registry can prove deterministic persistence and replay, but it cannot open a governed diagnostic branch. It is not useful diagnostic capability and does not justify unlocking external Response Body collection.
+- **Empty-registry orchestration is lifecycle proof only:** canonical Root Cause Explorer orchestration against the empty registry proves deterministic persistence and replay, but it cannot open a governed diagnostic branch. It is not useful diagnostic capability and does not justify unlocking external Response Body collection.
 - **Root-cause confirmation:** Root Cause Explorer remains diagnostic exploration. No contract exists yet for a persisted CSE-confirmed root-cause judgment.
 - **Guidance, not drafted reply:** classification-aware relevance consumption constrains Next Best Action and Customer Communication Strategy, but SupportLoop still does not draft or send a customer reply.
 - **`type: improvement` re-runs:** settled. Issue type does not gate Live Re-run eligibility. Improvement issues receive no special exclusion and no special execution path.
@@ -859,7 +898,7 @@ The following remain in SupportLoop's product scope but should not be mistaken f
 - API Reference retrieval
 - SDK examples for curl, Python, and JavaScript
 - SerpApi Blog search
-- Root Cause Explorer CLI, Timeline orchestration, and persisted result lifecycle
+- First explicitly reviewed diagnostic knowledge record and useful live-consumption regression
 - Parameter Intelligence
 - Code Review for pasted SDK snippets
 - Investigation Summary
@@ -873,7 +912,7 @@ Deferred beyond the first release:
 - Learning Center
 - Playground Builder
 
-Persisted Playground relevance judgments have classification-aware, scope-preserving consumers in Next Best Action and Customer Communication Strategy. Root Cause Explorer has an isolated deterministic consumer for trusted Response Body evidence, and diagnostic knowledge now has a repository-owned governance boundary. The next architectural slice is canonical Root Cause Explorer orchestration and replay using response bodies SupportLoop already owns. With the registry empty, that slice proves lifecycle integrity only. Response Body remains locked until explicitly reviewed knowledge demonstrates useful diagnostic consumption through the live consumer.
+Persisted Playground relevance judgments have classification-aware, scope-preserving consumers in Next Best Action and Customer Communication Strategy. Root Cause Explorer now has a canonical append-only Timeline step, fixed-registry new-run orchestration, interruption recovery, and exact historical replay using response bodies SupportLoop already owns. With the registry empty, this proves lifecycle integrity only. The next recommended slice is the first explicitly reviewed repository-governed diagnostic knowledge record plus a useful live-consumption regression through the canonical lifecycle. Response Body must remain locked in Guided Intake until that reviewed knowledge demonstrates useful diagnostic consumption without weakening the accepted evidence and claim boundaries.
 
 ---
 

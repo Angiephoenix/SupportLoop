@@ -7,6 +7,8 @@
 // classifications, write the investigation, or produce downstream guidance.
 
 import {
+  LEGACY_TIMELINE_CONTRACT_VERSION,
+  ROOT_CAUSE_EXPLORER_TIMELINE_CONTRACT_VERSION,
   TIMELINE_STATUS_COMPLETED,
   TIMELINE_STATUS_FAILED,
   TIMELINE_STATUS_SKIPPED,
@@ -21,6 +23,10 @@ import {
   assemblePlaygroundObservations,
   assertValidPlaygroundEvidenceRelevanceResult,
 } from './playground-evidence-relevance.mjs';
+import {
+  assertValidRootCauseExplorerTimelineStep,
+  ROOT_CAUSE_EXPLORER_STEP_ID,
+} from './root-cause-explorer-lifecycle.mjs';
 
 export const GUIDED_INTAKE_STEP_ID = 'guided_intake';
 export const ISSUE_MATCHING_STEP_ID = 'issue_matching';
@@ -51,6 +57,8 @@ export const VERDICT_PHASE_RELEVANCE_NOT_REQUIRED =
   'relevance_not_required';
 export const VERDICT_PHASE_RELEVANCE_COMPLETE =
   'relevance_complete';
+export const VERDICT_PHASE_AWAITING_ROOT_CAUSE_EXPLORER =
+  'awaiting_root_cause_explorer';
 export const VERDICT_PHASE_FINALIZED = 'finalized';
 
 export const CANONICAL_VERDICT_TIMELINE_STEP_IDS = Object.freeze([
@@ -65,7 +73,11 @@ export const CANONICAL_VERDICT_TIMELINE_STEP_IDS = Object.freeze([
   PLAYGROUND_EVIDENCE_RELEVANCE_STEP_ID,
   NEXT_BEST_ACTION_STEP_ID,
   CUSTOMER_COMMUNICATION_STEP_ID,
+  ROOT_CAUSE_EXPLORER_STEP_ID,
 ]);
+export const LEGACY_CANONICAL_VERDICT_TIMELINE_STEP_IDS = Object.freeze(
+  CANONICAL_VERDICT_TIMELINE_STEP_IDS.slice(0, -1)
+);
 
 const TERMINAL_TIMELINE_STATUSES = new Set([
   TIMELINE_STATUS_COMPLETED,
@@ -102,11 +114,31 @@ function requireNonEmptyString(value, label) {
   return value;
 }
 
-function assertTerminalStep(step, index) {
+function resolveTimelineContractVersion(artifact) {
+  const version = artifact.timelineContractVersion;
+  if (version === undefined) {
+    return LEGACY_TIMELINE_CONTRACT_VERSION;
+  }
+  if (
+    version !== LEGACY_TIMELINE_CONTRACT_VERSION &&
+    version !== ROOT_CAUSE_EXPLORER_TIMELINE_CONTRACT_VERSION
+  ) {
+    throw new Error(`unsupported Timeline contract version: ${version}`);
+  }
+  return version;
+}
+
+function canonicalStepIdsForContract(version) {
+  return version === LEGACY_TIMELINE_CONTRACT_VERSION
+    ? LEGACY_CANONICAL_VERDICT_TIMELINE_STEP_IDS
+    : CANONICAL_VERDICT_TIMELINE_STEP_IDS;
+}
+
+function assertTerminalStep(step, index, canonicalStepIds) {
   const label = `investigation artifact.timeline[${index}]`;
   assertPlainObject(step, label);
 
-  const expectedId = CANONICAL_VERDICT_TIMELINE_STEP_IDS[index];
+  const expectedId = canonicalStepIds[index];
   if (step.id !== expectedId) {
     throw new Error(
       `${label}.id must be ${expectedId}; Timeline gaps, duplicates, and reordering are not legal`
@@ -269,14 +301,24 @@ export function assertLegalVerdictTimelinePhase(artifact) {
   }
 
   const timeline = artifact.timeline;
+  const timelineContractVersion = resolveTimelineContractVersion(artifact);
+  const canonicalStepIds = canonicalStepIdsForContract(
+    timelineContractVersion
+  );
+  const phaseMetadata = {
+    timelineContractVersion,
+    canonicalStepIds,
+  };
   if (timeline.length === 0) {
     throw new Error('investigation Timeline must contain guided_intake');
   }
-  if (timeline.length > CANONICAL_VERDICT_TIMELINE_STEP_IDS.length) {
+  if (timeline.length > canonicalStepIds.length) {
     throw new Error('investigation Timeline contains steps after finalization');
   }
 
-  timeline.forEach(assertTerminalStep);
+  timeline.forEach((step, index) =>
+    assertTerminalStep(step, index, canonicalStepIds)
+  );
 
   if (timeline[0].status !== TIMELINE_STATUS_COMPLETED) {
     throw new Error('guided_intake must be completed');
@@ -284,10 +326,12 @@ export function assertLegalVerdictTimelinePhase(artifact) {
 
   if (timeline.length === 1) {
     return {
+      ...phaseMetadata,
       phase: VERDICT_PHASE_FRESH_EVIDENCE_COLLECTION,
       matchedIssue: null,
       observations: [],
       relevanceStep: null,
+      rootCauseExplorerStep: null,
     };
   }
 
@@ -296,8 +340,9 @@ export function assertLegalVerdictTimelinePhase(artifact) {
     assertNoMatchPrefix(timeline);
 
     return {
+      ...phaseMetadata,
       phase:
-        timeline.length === CANONICAL_VERDICT_TIMELINE_STEP_IDS.length
+        timeline.length === canonicalStepIds.length
           ? VERDICT_PHASE_FINALIZED
           : VERDICT_PHASE_NO_MATCH_FINALIZING,
       matchedIssue: null,
@@ -306,6 +351,9 @@ export function assertLegalVerdictTimelinePhase(artifact) {
         timeline.find(
           (step) => step.id === PLAYGROUND_EVIDENCE_RELEVANCE_STEP_ID
         ) ?? null,
+      rootCauseExplorerStep:
+        timeline.find((step) => step.id === ROOT_CAUSE_EXPLORER_STEP_ID) ??
+        null,
     };
   }
 
@@ -320,6 +368,7 @@ export function assertLegalVerdictTimelinePhase(artifact) {
 
   if (timeline.length === 8) {
     return {
+      ...phaseMetadata,
       phase:
         observations.length > 0
           ? VERDICT_PHASE_AWAITING_RELEVANCE
@@ -327,6 +376,7 @@ export function assertLegalVerdictTimelinePhase(artifact) {
       matchedIssue,
       observations,
       relevanceStep: null,
+      rootCauseExplorerStep: null,
     };
   }
 
@@ -339,13 +389,48 @@ export function assertLegalVerdictTimelinePhase(artifact) {
 
   assertDownstreamPrefix(timeline);
 
+  if (
+    timelineContractVersion === LEGACY_TIMELINE_CONTRACT_VERSION &&
+    timeline.length === LEGACY_CANONICAL_VERDICT_TIMELINE_STEP_IDS.length
+  ) {
+    return {
+      ...phaseMetadata,
+      phase: VERDICT_PHASE_FINALIZED,
+      matchedIssue,
+      observations,
+      relevanceStep,
+      rootCauseExplorerStep: null,
+    };
+  }
+
+  if (timeline.length === 11) {
+    return {
+      ...phaseMetadata,
+      phase: VERDICT_PHASE_AWAITING_ROOT_CAUSE_EXPLORER,
+      matchedIssue,
+      observations,
+      relevanceStep,
+      rootCauseExplorerStep: null,
+    };
+  }
+
+  const rootCauseExplorerStep = timeline[11] ?? null;
+  if (rootCauseExplorerStep) {
+    assertValidRootCauseExplorerTimelineStep(
+      timeline,
+      rootCauseExplorerStep
+    );
+  }
+
   return {
+    ...phaseMetadata,
     phase:
-      timeline.length === CANONICAL_VERDICT_TIMELINE_STEP_IDS.length
+      timeline.length === canonicalStepIds.length
         ? VERDICT_PHASE_FINALIZED
         : VERDICT_PHASE_RELEVANCE_COMPLETE,
     matchedIssue,
     observations,
     relevanceStep,
+    rootCauseExplorerStep,
   };
 }

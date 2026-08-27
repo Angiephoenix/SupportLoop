@@ -133,7 +133,7 @@ function knowledge({
   return record;
 }
 
-test('keeps Response Body locked and leaves the canonical Timeline unchanged', () => {
+test('keeps Response Body locked while the existing consumer becomes canonical', () => {
   const response = EVIDENCE_CATEGORIES.find(
     (category) => category.id === 'response'
   );
@@ -141,12 +141,10 @@ test('keeps Response Body locked and leaves the canonical Timeline unchanged', (
   assert.ok(response);
   assert.equal(response.live, false);
   assert.equal(ASK_ORDER.includes('response'), false);
-  assert.equal(CANONICAL_VERDICT_TIMELINE_STEP_IDS.length, 11);
+  assert.equal(CANONICAL_VERDICT_TIMELINE_STEP_IDS.length, 12);
   assert.equal(
-    CANONICAL_VERDICT_TIMELINE_STEP_IDS.some((id) =>
-      id.includes('root_cause')
-    ),
-    false
+    CANONICAL_VERDICT_TIMELINE_STEP_IDS.includes('root_cause_explorer'),
+    true
   );
 });
 

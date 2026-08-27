@@ -29,6 +29,10 @@ import {
   SCOPE_REPORTED_REQUEST,
 } from '../scripts/playground-evidence-relevance.mjs';
 import {
+  NO_RERUN_RESPONSE_BODY_EVIDENCE_REASON,
+  ROOT_CAUSE_EXPLORER_STEP_ID,
+} from '../scripts/root-cause-explorer-lifecycle.mjs';
+import {
   clone,
   guidedIntakeStep,
   makeArtifact,
@@ -165,6 +169,11 @@ async function createProductionPartialNextAction({
   assertSucceeded(firstResume);
 
   const partial = await readJson(investigationPath);
+  const removedRootCauseExplorer = partial.timeline.pop();
+  assert.equal(
+    removedRootCauseExplorer.id,
+    ROOT_CAUSE_EXPLORER_STEP_ID
+  );
   const removedCommunication = partial.timeline.pop();
   assert.equal(
     removedCommunication.id,
@@ -340,8 +349,19 @@ test('validate, persist, and resume is read-only then exactly-once and replay-on
         effect.judgmentState === 'deferred' &&
         /Do not make a customer-facing behavioural claim/.test(
           effect.instruction
-        )
+      )
     )
+  );
+  assert.equal(finalized.timeline[11].id, ROOT_CAUSE_EXPLORER_STEP_ID);
+  assert.equal(finalized.timeline[11].status, 'completed');
+  assert.equal(
+    finalized.timeline[11].result.explorations[0].outcome,
+    'insufficient_diagnostic_evidence'
+  );
+  assert.deepEqual(
+    finalized.timeline[11].inputs.diagnosticKnowledgeSelection
+      .selectedKnowledge,
+    []
   );
   await assertPathAbsent(path.join(workingDirectory, 'data'));
 
@@ -450,11 +470,12 @@ test('a valid partial Next Best Action is preserved exactly while resume appends
   const finalized = await readJson(paths.investigationPath);
   assert.deepEqual(finalized.timeline.slice(0, 10), preservedPrefix);
   assert.deepEqual(finalized.timeline[9], preservedNextAction);
-  assert.equal(finalized.timeline.length, 11);
+  assert.equal(finalized.timeline.length, 12);
   assert.equal(
     finalized.timeline[10].id,
     'customer_communication_strategy'
   );
+  assert.equal(finalized.timeline[11].id, ROOT_CAUSE_EXPLORER_STEP_ID);
   assert.equal(
     assertLegalVerdictTimelinePhase(finalized).phase,
     VERDICT_PHASE_FINALIZED
@@ -583,6 +604,13 @@ for (const rerunState of [
       finalized.timeline[10].reason,
       /consumed the persisted scoped Playground relevance judgments/
     );
+    assert.equal(finalized.timeline[11].id, ROOT_CAUSE_EXPLORER_STEP_ID);
+    assert.equal(finalized.timeline[11].status, 'skipped');
+    assert.equal(
+      finalized.timeline[11].reason,
+      NO_RERUN_RESPONSE_BODY_EVIDENCE_REASON
+    );
+    assert.equal(finalized.timeline[11].result, null);
     assert.equal(
       assertLegalVerdictTimelinePhase(finalized).phase,
       VERDICT_PHASE_FINALIZED

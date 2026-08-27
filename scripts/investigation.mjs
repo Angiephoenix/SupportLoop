@@ -18,6 +18,10 @@ import { createHash, randomUUID } from 'node:crypto';
 import path from 'node:path';
 
 export const SCHEMA_VERSION = 1;
+export const LEGACY_TIMELINE_CONTRACT_VERSION = 1;
+export const ROOT_CAUSE_EXPLORER_TIMELINE_CONTRACT_VERSION = 2;
+export const CURRENT_TIMELINE_CONTRACT_VERSION =
+  ROOT_CAUSE_EXPLORER_TIMELINE_CONTRACT_VERSION;
 export const INVESTIGATIONS_DIR = path.join(
   process.cwd(),
   'data',
@@ -140,6 +144,7 @@ export function createInvestigation({ context, now = new Date() }) {
     filePath: path.join(INVESTIGATIONS_DIR, `${id}.json`),
     artifact: {
       schemaVersion: SCHEMA_VERSION,
+      timelineContractVersion: CURRENT_TIMELINE_CONTRACT_VERSION,
       investigation: {
         id,
         createdAt: timestamp,
@@ -258,6 +263,16 @@ export async function loadInvestigation(filePath) {
   if (artifact?.schemaVersion !== SCHEMA_VERSION) {
     throw new Error(
       `unsupported investigation schema version: ${artifact?.schemaVersion ?? 'missing'}`
+    );
+  }
+  if (
+    artifact.timelineContractVersion !== undefined &&
+    artifact.timelineContractVersion !== LEGACY_TIMELINE_CONTRACT_VERSION &&
+    artifact.timelineContractVersion !==
+      ROOT_CAUSE_EXPLORER_TIMELINE_CONTRACT_VERSION
+  ) {
+    throw new Error(
+      `unsupported Timeline contract version: ${artifact.timelineContractVersion}`
     );
   }
   if (!artifact?.investigation?.id) {

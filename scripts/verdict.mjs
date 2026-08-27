@@ -30,6 +30,7 @@ import {
   STATE_FAILED,
 } from './rerun.mjs';
 import {
+  LEGACY_TIMELINE_CONTRACT_VERSION,
   loadInvestigation,
   recordTimelineStep,
   buildFileProvenance,
@@ -38,7 +39,6 @@ import {
 } from './investigation.mjs';
 import {
   assertLegalVerdictTimelinePhase,
-  CANONICAL_VERDICT_TIMELINE_STEP_IDS,
   PLAYGROUND_EVIDENCE_RELEVANCE_STEP_ID,
   NEXT_BEST_ACTION_STEP_ID,
   CUSTOMER_COMMUNICATION_STEP_ID,
@@ -49,11 +49,16 @@ import {
   VERDICT_PHASE_AWAITING_RELEVANCE,
   VERDICT_PHASE_RELEVANCE_NOT_REQUIRED,
   VERDICT_PHASE_RELEVANCE_COMPLETE,
+  VERDICT_PHASE_AWAITING_ROOT_CAUSE_EXPLORER,
   VERDICT_PHASE_FINALIZED,
 } from './verdict-timeline.mjs';
 import {
   buildPlaygroundEvidenceRelevanceConsumption,
 } from './playground-evidence-relevance-consumption.mjs';
+import {
+  printRootCauseExplorerTimelineResult,
+  recordRootCauseExplorerTimelineStep,
+} from './root-cause-explorer-lifecycle.mjs';
 
 // ---- Repository-state model -------------------------------------------------------
 //
@@ -777,7 +782,15 @@ async function recordSkippedSteps(
 async function finishNoMatchTimeline(investigationState) {
   if (!investigationState) return;
 
-  const remainingIds = CANONICAL_VERDICT_TIMELINE_STEP_IDS.slice(
+  const phaseState = assertLegalVerdictTimelinePhase(
+    investigationState.artifact
+  );
+  if (phaseState.phase !== VERDICT_PHASE_NO_MATCH_FINALIZING) {
+    throw new Error(
+      `no-match finalization requires ${VERDICT_PHASE_NO_MATCH_FINALIZING} phase; current phase is ${phaseState.phase}`
+    );
+  }
+  const remainingIds = phaseState.canonicalStepIds.slice(
     investigationState.artifact.timeline.length
   );
 
@@ -1093,11 +1106,36 @@ async function appendPersistedDownstreamGuidance(investigationState) {
     });
   }
 
+  const rootCauseCheckpoint = assertLegalVerdictTimelinePhase(
+    investigationState.artifact
+  );
+  if (
+    rootCauseCheckpoint.phase === VERDICT_PHASE_FINALIZED &&
+    rootCauseCheckpoint.timelineContractVersion ===
+      LEGACY_TIMELINE_CONTRACT_VERSION
+  ) {
+    return;
+  }
+  if (
+    rootCauseCheckpoint.phase !==
+    VERDICT_PHASE_AWAITING_ROOT_CAUSE_EXPLORER
+  ) {
+    throw new Error(
+      'Verdict did not reach the Root Cause Explorer checkpoint'
+    );
+  }
+
+  const rootCauseExplorerStep =
+    await recordRootCauseExplorerTimelineStep(investigationState);
+  printRootCauseExplorerTimelineResult(rootCauseExplorerStep);
+
   const finalized = assertLegalVerdictTimelinePhase(
     investigationState.artifact
   );
   if (finalized.phase !== VERDICT_PHASE_FINALIZED) {
-    throw new Error('Verdict did not reach a finalized Timeline phase');
+    throw new Error(
+      'Root Cause Explorer did not reach a finalized Timeline phase'
+    );
   }
 }
 
@@ -1230,6 +1268,31 @@ async function main() {
         'No successful Playground re-run observation requires relevance judgment. Continuing from the persisted factual skip.'
       );
       await appendPersistedDownstreamGuidance(investigationState);
+      printTimelineView(investigationState.artifact, {
+        filePath: investigationState.filePath,
+      });
+      await printFooter({ artifact: investigationState.artifact });
+      return;
+    }
+
+    if (
+      investigationPhaseState.phase ===
+      VERDICT_PHASE_AWAITING_ROOT_CAUSE_EXPLORER
+    ) {
+      console.log(
+        'Continuing from the complete persisted Verdict prefix into Root Cause Explorer.'
+      );
+      const rootCauseExplorerStep =
+        await recordRootCauseExplorerTimelineStep(investigationState);
+      printRootCauseExplorerTimelineResult(rootCauseExplorerStep);
+      const finalized = assertLegalVerdictTimelinePhase(
+        investigationState.artifact
+      );
+      if (finalized.phase !== VERDICT_PHASE_FINALIZED) {
+        throw new Error(
+          'Root Cause Explorer did not reach a finalized Timeline phase'
+        );
+      }
       printTimelineView(investigationState.artifact, {
         filePath: investigationState.filePath,
       });

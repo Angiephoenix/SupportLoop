@@ -10,6 +10,9 @@ import {
   SCOPE_CUSTOMER_REQUEST,
 } from '../../scripts/playground-evidence-relevance.mjs';
 import {
+  CURRENT_TIMELINE_CONTRACT_VERSION,
+} from '../../scripts/investigation.mjs';
+import {
   STATE_FAILED,
   STATE_NO_SEARCH,
   STATE_NOT_REPRODUCIBLE,
@@ -23,6 +26,10 @@ import {
   NO_MATCH_REASON,
   PLAYGROUND_EVIDENCE_RELEVANCE_STEP_ID,
 } from '../../scripts/verdict-timeline.mjs';
+import {
+  buildRootCauseExplorerTimelineStep,
+  ROOT_CAUSE_EXPLORER_STEP_ID,
+} from '../../scripts/root-cause-explorer-lifecycle.mjs';
 
 export const TEST_TIME = '2026-08-25T12:00:00.000Z';
 export const TEST_INVESTIGATION_ID =
@@ -69,6 +76,7 @@ function withCanonicalSequences(timeline) {
 export function makeArtifact(timeline) {
   return {
     schemaVersion: 1,
+    timelineContractVersion: CURRENT_TIMELINE_CONTRACT_VERSION,
     investigation: {
       id: TEST_INVESTIGATION_ID,
       createdAt: TEST_TIME,
@@ -511,6 +519,16 @@ export function appendDownstreamGuidance(
     });
   }
 
+  return next;
+}
+
+export function appendRootCauseExplorer(artifact) {
+  const next = clone(artifact);
+  const step = buildRootCauseExplorerTimelineStep(next.timeline);
+  next.timeline.push({
+    ...timelineStep(ROOT_CAUSE_EXPLORER_STEP_ID, step),
+    sequence: next.timeline.length + 1,
+  });
   return next;
 }
 

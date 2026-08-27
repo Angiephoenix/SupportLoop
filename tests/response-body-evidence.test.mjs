@@ -74,7 +74,7 @@ function requestBinding(
   };
 }
 
-test('keeps Response Body locked in Guided Intake and out of the canonical Timeline', () => {
+test('keeps Response Body collection locked while Root Cause Explorer becomes canonical', () => {
   const responseCategory = EVIDENCE_CATEGORIES.find(
     (category) => category.id === 'response'
   );
@@ -84,8 +84,12 @@ test('keeps Response Body locked in Guided Intake and out of the canonical Timel
   assert.equal(responseCategory.consumers[0], 'Root Cause Explorer');
   assert.equal(ASK_ORDER.includes('response'), false);
   assert.equal(
+    CANONICAL_VERDICT_TIMELINE_STEP_IDS.includes('root_cause_explorer'),
+    true
+  );
+  assert.equal(
     CANONICAL_VERDICT_TIMELINE_STEP_IDS.some((id) =>
-      id.includes('root_cause') || id.includes('response_body')
+      id.includes('response_body')
     ),
     false
   );
