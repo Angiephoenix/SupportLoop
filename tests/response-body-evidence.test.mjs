@@ -82,6 +82,7 @@ test('keeps Response Body collection locked while Root Cause Explorer becomes ca
   assert.ok(responseCategory);
   assert.equal(responseCategory.live, false);
   assert.equal(responseCategory.consumers[0], 'Root Cause Explorer');
+  assert.match(responseCategory.unlock, /external Response Body collection/);
   assert.equal(ASK_ORDER.includes('response'), false);
   assert.equal(
     CANONICAL_VERDICT_TIMELINE_STEP_IDS.includes('root_cause_explorer'),

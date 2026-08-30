@@ -71,7 +71,8 @@ export const EVIDENCE_CATEGORIES = [
     label: 'Response body',
     consumers: ['Root Cause Explorer'],
     live: false,
-    unlock: 'Available when Root Cause Explorer is enabled',
+    unlock:
+      'Available when external Response Body collection has a live governed lifecycle',
   },
   {
     id: 'runtime',

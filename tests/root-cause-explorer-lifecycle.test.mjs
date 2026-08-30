@@ -44,9 +44,14 @@ import {
 import {
   assertLegalVerdictTimelinePhase,
   CANONICAL_VERDICT_TIMELINE_STEP_IDS,
+  ROOT_CAUSE_EXPLORER_V2_CANONICAL_VERDICT_TIMELINE_STEP_IDS,
   VERDICT_PHASE_AWAITING_ROOT_CAUSE_EXPLORER,
   VERDICT_PHASE_FINALIZED,
+  VERDICT_PHASE_ROOT_CAUSE_EXPLORER_COMPLETE,
 } from '../scripts/verdict-timeline.mjs';
+import {
+  ROOT_CAUSE_EXPLORER_TIMELINE_CONTRACT_VERSION,
+} from '../scripts/investigation.mjs';
 import {
   appendCompletedRelevance,
   appendDownstreamGuidance,
@@ -145,9 +150,42 @@ async function makeTempCase(t, name) {
   };
 }
 
+async function makeFinalizedOperationalSpellingCase(t, name) {
+  const { workingDirectory, investigationPath } = await makeTempCase(
+    t,
+    name
+  );
+  const artifact = appendCompletedRelevance(makeMatchedCheckpoint());
+  artifact.timeline[4].result.result.result = {
+    search_metadata: { status: 'Success' },
+    search_information: {
+      organic_results_state: SPELLING_FIX_RESULT_STATE,
+    },
+    organic_results: [{ position: 1 }],
+  };
+  await writeJson(investigationPath, artifact);
+  const verdict = runCli(
+    'verdict.mjs',
+    ['--investigation', investigationPath, '--resume'],
+    { cwd: workingDirectory }
+  );
+  assertSucceeded(verdict);
+  return {
+    workingDirectory,
+    investigationPath,
+    finalized: await readJson(investigationPath),
+  };
+}
+
 function awaitingRootCauseArtifact({ sameCache = true } = {}) {
   return appendDownstreamGuidance(
-    appendCompletedRelevance(makeMatchedCheckpoint({ sameCache }))
+    appendCompletedRelevance(
+      makeMatchedCheckpoint({
+        sameCache,
+        timelineContractVersion:
+          ROOT_CAUSE_EXPLORER_TIMELINE_CONTRACT_VERSION,
+      })
+    )
   );
 }
 
@@ -158,8 +196,10 @@ function legacyFinalizedMatchedArtifact() {
 }
 
 function legacyFinalizedNoMatchArtifact() {
-  const artifact = makeNoMatchArtifact({ finalized: true });
-  artifact.timeline.pop();
+  const artifact = makeNoMatchArtifact({
+    finalized: true,
+    timelineContractVersion: 1,
+  });
   delete artifact.timelineContractVersion;
   return artifact;
 }
@@ -289,7 +329,9 @@ test('Verdict persists the first governed selection for a non-matching response 
     assertLegalVerdictTimelinePhase(finalized).phase,
     VERDICT_PHASE_FINALIZED
   );
-  const step = finalized.timeline[11];
+  const step = finalized.timeline.find(
+    (entry) => entry.id === ROOT_CAUSE_EXPLORER_STEP_ID
+  );
   assert.equal(step.status, 'completed');
   assert.equal(step.inputs.responseBodyEvidence.length, 1);
   assert.equal(
@@ -340,6 +382,10 @@ test('Verdict persists the first governed selection for a non-matching response 
   );
   assertSucceeded(replay);
   assert.match(replay.stdout, /Historical replay validation passed/);
+  assert.match(
+    replay.stdout,
+    /Operational downstream consumption validation passed/
+  );
   assert.match(replay.stdout, /Exact historical knowledge versions: 1/);
   assert.match(replay.stdout, /was not modified/);
   assert.equal(await readFile(investigationPath, 'utf8'), beforeReplay);
@@ -378,7 +424,9 @@ test('the first governed spelling-fix rule flows through the canonical lifecycle
     assertSucceeded(verdict);
 
     const finalized = await readJson(investigationPath);
-    const step = finalized.timeline[11];
+    const step = finalized.timeline.find(
+      (entry) => entry.id === ROOT_CAUSE_EXPLORER_STEP_ID
+    );
     assert.deepEqual(
       step.inputs.diagnosticKnowledgeSelection.selectedKnowledge,
       [selectedKnowledgeEntry(activeKnowledge)]
@@ -420,11 +468,11 @@ test('the first governed spelling-fix rule flows through the canonical lifecycle
     [GAP_SOURCE_COMPLETENESS]
   );
   assert.equal(
-    matching.finalized.timeline[11].result.summary.diagnosticBranchCount,
+    matching.finalized.timeline[9].result.summary.diagnosticBranchCount,
     1
   );
   assert.equal(
-    matching.finalized.timeline[11].result.summary.discriminatingCheckCount,
+    matching.finalized.timeline[9].result.summary.discriminatingCheckCount,
     1
   );
 
@@ -454,10 +502,71 @@ test('the first governed spelling-fix rule flows through the canonical lifecycle
   assert.deepEqual(nearby.exploration.diagnosticBranches, []);
   assert.deepEqual(nearby.exploration.discriminatingChecks, []);
   assert.doesNotMatch(
-    JSON.stringify(nearby.finalized.timeline[11]),
+    JSON.stringify(nearby.finalized.timeline[9]),
     /rootCause|likelyRootCause/
   );
 });
+
+for (const tampering of [
+  {
+    name: 'missing Next Best Action Root Cause Explorer effects',
+    mutate(artifact) {
+      delete artifact.timeline[10].result.rootCauseExplorerEffects;
+    },
+    error: /next_best_action result\.rootCauseExplorerEffects must be an array/,
+  },
+  {
+    name: 'changed Root Cause Explorer-derived Next Best Action',
+    mutate(artifact) {
+      const step = artifact.timeline[10];
+      const [effect] = step.result.rootCauseExplorerEffects;
+      const actionIndex = step.result.actions.indexOf(effect.instruction);
+      assert.notEqual(actionIndex, -1);
+      step.result.actions[actionIndex] =
+        'Tampered diagnostic action that was not deterministically derived';
+    },
+    error: /next_best_action actions do not match the relevance-aware downstream output/,
+  },
+  {
+    name: 'changed Customer Communication Root Cause Explorer effects',
+    mutate(artifact) {
+      artifact.timeline[11].result.rootCauseExplorerEffects[0]
+        .instruction =
+        'Tampered diagnostic communication effect without evidence limits';
+    },
+    error: /customer_communication_strategy Root Cause Explorer effects do not match/,
+  },
+]) {
+  test(`finalized v3 replay rejects ${tampering.name} read-only`, async (t) => {
+    const {
+      workingDirectory,
+      investigationPath,
+      finalized,
+    } = await makeFinalizedOperationalSpellingCase(
+      t,
+      `v3-${tampering.name.replaceAll(' ', '-')}`
+    );
+    assert.equal(
+      assertLegalVerdictTimelinePhase(finalized).phase,
+      VERDICT_PHASE_FINALIZED
+    );
+    tampering.mutate(finalized);
+    await writeJson(investigationPath, finalized);
+    const beforeReplay = await readFile(investigationPath, 'utf8');
+
+    const replay = runCli(
+      'root-cause-explorer-cli.mjs',
+      ['--investigation', investigationPath, '--replay'],
+      { cwd: workingDirectory }
+    );
+
+    assertFailed(replay, tampering.error);
+    assert.equal(
+      await readFile(investigationPath, 'utf8'),
+      beforeReplay
+    );
+  });
+}
 
 test('the lifecycle CLI recovers an interrupted 11-step prefix by appending only Root Cause Explorer', async (t) => {
   const { workingDirectory, investigationPath } = await makeTempCase(
@@ -483,6 +592,54 @@ test('the lifecycle CLI recovers an interrupted 11-step prefix by appending only
   assert.deepEqual(finalized.timeline.slice(0, 11), preservedPrefix);
   assert.equal(finalized.timeline.length, 12);
   assert.equal(finalized.timeline[11].id, ROOT_CAUSE_EXPLORER_STEP_ID);
+  assert.equal(
+    assertLegalVerdictTimelinePhase(finalized).phase,
+    VERDICT_PHASE_FINALIZED
+  );
+});
+
+test('the lifecycle CLI records v3 Root Cause Explorer before downstream guidance and hands back to Verdict', async (t) => {
+  const { workingDirectory, investigationPath } = await makeTempCase(
+    t,
+    'operational-interrupted-prefix'
+  );
+  const artifact = appendCompletedRelevance(makeMatchedCheckpoint());
+  const preservedPrefix = clone(artifact.timeline);
+  assert.equal(
+    assertLegalVerdictTimelinePhase(artifact).phase,
+    VERDICT_PHASE_AWAITING_ROOT_CAUSE_EXPLORER
+  );
+  await writeJson(investigationPath, artifact);
+
+  const exploration = runCli(
+    'root-cause-explorer-cli.mjs',
+    ['--investigation', investigationPath],
+    { cwd: workingDirectory }
+  );
+  assertSucceeded(exploration);
+  assert.match(exploration.stdout, /ROOT CAUSE EXPLORER/);
+  assert.match(
+    exploration.stdout,
+    /Continue the investigation with:[\s\S]*verdict\.mjs[\s\S]*--resume/
+  );
+
+  const explored = await readJson(investigationPath);
+  assert.deepEqual(explored.timeline.slice(0, 9), preservedPrefix);
+  assert.equal(explored.timeline.length, 10);
+  assert.equal(explored.timeline[9].id, ROOT_CAUSE_EXPLORER_STEP_ID);
+  assert.equal(
+    assertLegalVerdictTimelinePhase(explored).phase,
+    VERDICT_PHASE_ROOT_CAUSE_EXPLORER_COMPLETE
+  );
+
+  const resume = runCli(
+    'verdict.mjs',
+    ['--investigation', investigationPath, '--resume'],
+    { cwd: workingDirectory }
+  );
+  assertSucceeded(resume);
+  const finalized = await readJson(investigationPath);
+  assert.deepEqual(finalized.timeline.slice(0, 10), explored.timeline);
   assert.equal(
     assertLegalVerdictTimelinePhase(finalized).phase,
     VERDICT_PHASE_FINALIZED
@@ -563,6 +720,57 @@ test('legacy relevance-complete resume reaches the historical 11-step final stat
   await assertPathAbsent(path.join(workingDirectory, 'knowledge'));
 });
 
+test('version 2 resume preserves guidance-before-Root-Cause-Explorer meaning and shape', async (t) => {
+  const { workingDirectory, investigationPath } = await makeTempCase(
+    t,
+    'version-2-relevance-resume'
+  );
+  const artifact = appendCompletedRelevance(
+    makeMatchedCheckpoint({
+      timelineContractVersion:
+        ROOT_CAUSE_EXPLORER_TIMELINE_CONTRACT_VERSION,
+    })
+  );
+  await writeJson(investigationPath, artifact);
+
+  const resume = runCli(
+    'verdict.mjs',
+    ['--investigation', investigationPath, '--resume'],
+    { cwd: workingDirectory }
+  );
+  assertSucceeded(resume);
+
+  const finalized = await readJson(investigationPath);
+  assert.deepEqual(
+    finalized.timeline.map((step) => step.id),
+    ROOT_CAUSE_EXPLORER_V2_CANONICAL_VERDICT_TIMELINE_STEP_IDS
+  );
+  assert.equal(finalized.timeline[9].id, 'next_best_action');
+  assert.equal(
+    Object.hasOwn(
+      finalized.timeline[9].result,
+      'rootCauseExplorerEffects'
+    ),
+    false
+  );
+  assert.equal(
+    finalized.timeline[10].id,
+    'customer_communication_strategy'
+  );
+  assert.equal(
+    Object.hasOwn(
+      finalized.timeline[10].result,
+      'rootCauseExplorerEffects'
+    ),
+    false
+  );
+  assert.equal(finalized.timeline[11].id, ROOT_CAUSE_EXPLORER_STEP_ID);
+  assert.equal(
+    assertLegalVerdictTimelinePhase(finalized).phase,
+    VERDICT_PHASE_FINALIZED
+  );
+});
+
 test('replay accepts the canonical no-match Root Cause Explorer skip read-only', async (t) => {
   const { workingDirectory, investigationPath } = await makeTempCase(
     t,
@@ -627,6 +835,8 @@ test('a matched zero-observation path records a factual Root Cause Explorer skip
       makeMatchedCheckpoint({
         reportedState: STATE_NO_SEARCH,
         customerState: null,
+        timelineContractVersion:
+          ROOT_CAUSE_EXPLORER_TIMELINE_CONTRACT_VERSION,
       })
     )
   );

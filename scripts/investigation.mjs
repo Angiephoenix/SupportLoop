@@ -20,8 +20,9 @@ import path from 'node:path';
 export const SCHEMA_VERSION = 1;
 export const LEGACY_TIMELINE_CONTRACT_VERSION = 1;
 export const ROOT_CAUSE_EXPLORER_TIMELINE_CONTRACT_VERSION = 2;
+export const OPERATIONAL_ROOT_CAUSE_EXPLORER_TIMELINE_CONTRACT_VERSION = 3;
 export const CURRENT_TIMELINE_CONTRACT_VERSION =
-  ROOT_CAUSE_EXPLORER_TIMELINE_CONTRACT_VERSION;
+  OPERATIONAL_ROOT_CAUSE_EXPLORER_TIMELINE_CONTRACT_VERSION;
 export const INVESTIGATIONS_DIR = path.join(
   process.cwd(),
   'data',
@@ -269,7 +270,9 @@ export async function loadInvestigation(filePath) {
     artifact.timelineContractVersion !== undefined &&
     artifact.timelineContractVersion !== LEGACY_TIMELINE_CONTRACT_VERSION &&
     artifact.timelineContractVersion !==
-      ROOT_CAUSE_EXPLORER_TIMELINE_CONTRACT_VERSION
+      ROOT_CAUSE_EXPLORER_TIMELINE_CONTRACT_VERSION &&
+    artifact.timelineContractVersion !==
+      OPERATIONAL_ROOT_CAUSE_EXPLORER_TIMELINE_CONTRACT_VERSION
   ) {
     throw new Error(
       `unsupported Timeline contract version: ${artifact.timelineContractVersion}`

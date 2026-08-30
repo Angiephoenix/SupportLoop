@@ -18,8 +18,8 @@ import {
   CANONICAL_VERDICT_TIMELINE_STEP_IDS,
   NO_EXECUTABLE_OBSERVATIONS_REASON,
   NO_MATCH_REASON,
+  VERDICT_PHASE_AWAITING_ROOT_CAUSE_EXPLORER,
   VERDICT_PHASE_FINALIZED,
-  VERDICT_PHASE_RELEVANCE_COMPLETE,
 } from '../scripts/verdict-timeline.mjs';
 import {
   CLASSIFICATION_DIRECT_REPRODUCTION,
@@ -172,11 +172,6 @@ async function createProductionPartialNextAction({
   assertSucceeded(firstResume);
 
   const partial = await readJson(investigationPath);
-  const removedRootCauseExplorer = partial.timeline.pop();
-  assert.equal(
-    removedRootCauseExplorer.id,
-    ROOT_CAUSE_EXPLORER_STEP_ID
-  );
   const removedCommunication = partial.timeline.pop();
   assert.equal(
     removedCommunication.id,
@@ -273,7 +268,7 @@ test('validate, persist, and resume is read-only then exactly-once and replay-on
   );
   assert.equal(
     assertLegalVerdictTimelinePhase(persisted).phase,
-    VERDICT_PHASE_RELEVANCE_COMPLETE
+    VERDICT_PHASE_AWAITING_ROOT_CAUSE_EXPLORER
   );
 
   const beforeDuplicatePersistence = await readFile(
@@ -293,7 +288,7 @@ test('validate, persist, and resume is read-only then exactly-once and replay-on
 
   assertFailed(
     duplicatePersistence,
-    /must be in awaiting_relevance phase before relevance can be persisted; current phase is relevance_complete/
+    /must be in awaiting_relevance phase before relevance can be persisted; current phase is awaiting_root_cause_explorer/
   );
   assert.equal(
     await readFile(investigationPath, 'utf8'),
@@ -323,31 +318,31 @@ test('validate, persist, and resume is read-only then exactly-once and replay-on
     VERDICT_PHASE_FINALIZED
   );
   assert.deepEqual(
-    finalized.timeline[9].inputs.playgroundEvidenceRelevance,
-    {
-      stepId: 'playground_evidence_relevance',
-      status: 'completed',
-    }
-  );
-  assert.deepEqual(
     finalized.timeline[10].inputs.playgroundEvidenceRelevance,
     {
       stepId: 'playground_evidence_relevance',
       status: 'completed',
     }
   );
-  assert.equal(finalized.timeline[9].result.relevanceEffects.length, 2);
+  assert.deepEqual(
+    finalized.timeline[11].inputs.playgroundEvidenceRelevance,
+    {
+      stepId: 'playground_evidence_relevance',
+      status: 'completed',
+    }
+  );
+  assert.equal(finalized.timeline[10].result.relevanceEffects.length, 2);
   assert.ok(
-    finalized.timeline[9].result.relevanceEffects.every(
+    finalized.timeline[10].result.relevanceEffects.every(
       (effect) =>
         effect.judgmentState === 'deferred' &&
         effect.classification === null &&
         /Do not rely on/.test(effect.instruction)
     )
   );
-  assert.equal(finalized.timeline[10].result.relevanceEffects.length, 2);
+  assert.equal(finalized.timeline[11].result.relevanceEffects.length, 2);
   assert.ok(
-    finalized.timeline[10].result.relevanceEffects.every(
+    finalized.timeline[11].result.relevanceEffects.every(
       (effect) =>
         effect.judgmentState === 'deferred' &&
         /Do not make a customer-facing behavioural claim/.test(
@@ -355,16 +350,16 @@ test('validate, persist, and resume is read-only then exactly-once and replay-on
       )
     )
   );
-  assert.equal(finalized.timeline[11].id, ROOT_CAUSE_EXPLORER_STEP_ID);
-  assert.equal(finalized.timeline[11].status, 'completed');
+  assert.equal(finalized.timeline[9].id, ROOT_CAUSE_EXPLORER_STEP_ID);
+  assert.equal(finalized.timeline[9].status, 'completed');
   assert.equal(
-    finalized.timeline[11].result.explorations[0].outcome,
+    finalized.timeline[9].result.explorations[0].outcome,
     'insufficient_diagnostic_evidence'
   );
   const [activeKnowledge] =
     loadRepositoryDiagnosticKnowledgeRegistry().approvedKnowledge;
   assert.deepEqual(
-    finalized.timeline[11].inputs.diagnosticKnowledgeSelection
+    finalized.timeline[9].inputs.diagnosticKnowledgeSelection
       .selectedKnowledge,
     [
       {
@@ -387,7 +382,7 @@ test('validate, persist, and resume is read-only then exactly-once and replay-on
 
   assertFailed(
     secondResume,
-    /--resume requires relevance_complete phase; current phase is finalized/
+    /--resume requires a completed CSE relevance checkpoint ready for downstream work; current phase is finalized/
   );
   assert.equal(await readFile(investigationPath, 'utf8'), beforeSecondResume);
   await assertPathAbsent(path.join(workingDirectory, 'data'));
@@ -435,9 +430,9 @@ test('persisted mixed-scope classifications drive both downstream CLI consumers'
   );
 
   const finalized = await readJson(investigationPath);
-  const nextEffects = finalized.timeline[9].result.relevanceEffects;
+  const nextEffects = finalized.timeline[10].result.relevanceEffects;
   const communicationEffects =
-    finalized.timeline[10].result.relevanceEffects;
+    finalized.timeline[11].result.relevanceEffects;
   assert.deepEqual(
     nextEffects.map((effect) => [effect.scope, effect.classification]),
     [
@@ -466,12 +461,143 @@ test('persisted mixed-scope classifications drive both downstream CLI consumers'
   await assertPathAbsent(path.join(workingDirectory, 'data'));
 });
 
+test('the governed spelling branch is rendered and consumed without becoming a root-cause claim', async (t) => {
+  const {
+    workingDirectory,
+    investigationPath,
+    submissionPath,
+  } = await makeTempCase(t, 'operational-rce-positive');
+  const checkpoint = makeMatchedCheckpoint();
+  checkpoint.timeline[4].result.result.result = {
+    search_information: {
+      organic_results_state:
+        'Some results for exact spelling but showing fixed spelling',
+    },
+  };
+  await writeJson(investigationPath, checkpoint);
+  await writeJson(submissionPath, makeSubmission(checkpoint));
+
+  assertSucceeded(
+    runCli(
+      'playground-evidence-relevance-persistence.mjs',
+      [
+        '--investigation',
+        investigationPath,
+        '--submission',
+        submissionPath,
+      ],
+      { cwd: workingDirectory }
+    )
+  );
+  const resume = runCli(
+    'verdict.mjs',
+    ['--investigation', investigationPath, '--resume'],
+    { cwd: workingDirectory }
+  );
+
+  assertSucceeded(resume);
+  assert.match(resume.stdout, /ROOT CAUSE EXPLORER/);
+  assert.match(
+    resume.stdout,
+    /JSON Pointer \/search_information\/organic_results_state/
+  );
+  assert.match(
+    resume.stdout,
+    /Some results for exact spelling but showing fixed spelling/
+  );
+  assert.match(resume.stdout, /Response data or shape branch/);
+  assert.match(resume.stdout, /Obtain a complete response body/);
+  assert.match(resume.stdout, /Root Cause Explorer boundaries:/);
+
+  const finalized = await readJson(investigationPath);
+  assert.deepEqual(
+    finalized.timeline.map((step) => step.id),
+    CANONICAL_VERDICT_TIMELINE_STEP_IDS
+  );
+  const rootCauseExplorer = finalized.timeline[9];
+  const nextBestAction = finalized.timeline[10];
+  const communication = finalized.timeline[11];
+  assert.equal(
+    rootCauseExplorer.result.explorations[0].outcome,
+    'branches_identified'
+  );
+  assert.equal(
+    nextBestAction.result.rootCauseExplorerEffects.length,
+    2
+  );
+  assert.equal(
+    communication.result.rootCauseExplorerEffects.length,
+    2
+  );
+  assert.ok(
+    nextBestAction.result.rootCauseExplorerEffects.every(
+      (effect) => !Object.hasOwn(effect, 'rootCause')
+    )
+  );
+  assert.match(
+    communication.result.rootCauseExplorerEffects[0].instruction,
+    /Do not describe .* as a probable or confirmed cause/
+  );
+});
+
+test('the nearby governed spelling state stays branch-free throughout downstream consumption', async (t) => {
+  const {
+    workingDirectory,
+    investigationPath,
+    submissionPath,
+  } = await makeTempCase(t, 'operational-rce-negative');
+  const checkpoint = makeMatchedCheckpoint();
+  checkpoint.timeline[4].result.result.result = {
+    search_information: {
+      organic_results_state: 'Results for exact spelling',
+    },
+  };
+  await writeJson(investigationPath, checkpoint);
+  await writeJson(submissionPath, makeSubmission(checkpoint));
+
+  assertSucceeded(
+    runCli(
+      'playground-evidence-relevance-persistence.mjs',
+      [
+        '--investigation',
+        investigationPath,
+        '--submission',
+        submissionPath,
+      ],
+      { cwd: workingDirectory }
+    )
+  );
+  const resume = runCli(
+    'verdict.mjs',
+    ['--investigation', investigationPath, '--resume'],
+    { cwd: workingDirectory }
+  );
+
+  assertSucceeded(resume);
+  assert.match(resume.stdout, /Results for exact spelling/);
+  assert.match(resume.stdout, /Diagnostic branches:\n- none/);
+  assert.doesNotMatch(resume.stdout, /Response data or shape branch/);
+  const finalized = await readJson(investigationPath);
+  assert.equal(
+    finalized.timeline[9].result.explorations[0].outcome,
+    'insufficient_diagnostic_evidence'
+  );
+  assert.deepEqual(
+    finalized.timeline[10].result.rootCauseExplorerEffects,
+    []
+  );
+  assert.deepEqual(
+    finalized.timeline[11].result.rootCauseExplorerEffects,
+    []
+  );
+});
+
 test('a valid partial Next Best Action is preserved exactly while resume appends only Customer Communication', async (t) => {
   const paths = await makeTempCase(t, 'valid-partial-next-action');
   const partial = await createProductionPartialNextAction(paths);
   await assertPathAbsent(path.join(paths.workingDirectory, 'data'));
   const preservedPrefix = clone(partial.timeline);
-  const preservedNextAction = clone(partial.timeline[9]);
+  const preservedNextAction = clone(partial.timeline[10]);
 
   const resume = runCli(
     'verdict.mjs',
@@ -481,14 +607,14 @@ test('a valid partial Next Best Action is preserved exactly while resume appends
 
   assertSucceeded(resume);
   const finalized = await readJson(paths.investigationPath);
-  assert.deepEqual(finalized.timeline.slice(0, 10), preservedPrefix);
-  assert.deepEqual(finalized.timeline[9], preservedNextAction);
+  assert.deepEqual(finalized.timeline.slice(0, 11), preservedPrefix);
+  assert.deepEqual(finalized.timeline[10], preservedNextAction);
   assert.equal(finalized.timeline.length, 12);
   assert.equal(
-    finalized.timeline[10].id,
+    finalized.timeline[11].id,
     'customer_communication_strategy'
   );
-  assert.equal(finalized.timeline[11].id, ROOT_CAUSE_EXPLORER_STEP_ID);
+  assert.equal(finalized.timeline[9].id, ROOT_CAUSE_EXPLORER_STEP_ID);
   assert.equal(
     assertLegalVerdictTimelinePhase(finalized).phase,
     VERDICT_PHASE_FINALIZED
@@ -500,7 +626,7 @@ const partialNextActionTamperingCases = [
   {
     name: 'missing relevance effects',
     mutate(partial) {
-      delete partial.timeline[9].result.relevanceEffects;
+      delete partial.timeline[10].result.relevanceEffects;
     },
     error:
       /result\.relevanceEffects is required when relevance judgments exist/,
@@ -508,14 +634,14 @@ const partialNextActionTamperingCases = [
   {
     name: 'empty relevance effects',
     mutate(partial) {
-      partial.timeline[9].result.relevanceEffects = [];
+      partial.timeline[10].result.relevanceEffects = [];
     },
     error: /relevance effects do not match the persisted relevance judgments/,
   },
   {
     name: 'wrong-scope relevance effects',
     mutate(partial) {
-      partial.timeline[9].result.relevanceEffects[0].scope =
+      partial.timeline[10].result.relevanceEffects[0].scope =
         SCOPE_CUSTOMER_REQUEST;
     },
     error: /relevance effects do not match the persisted relevance judgments/,
@@ -523,7 +649,7 @@ const partialNextActionTamperingCases = [
   {
     name: 'wrong-classification relevance effects',
     mutate(partial) {
-      partial.timeline[9].result.relevanceEffects[0].classification =
+      partial.timeline[10].result.relevanceEffects[0].classification =
         CLASSIFICATION_NON_MATERIAL_CONTEXT;
     },
     error: /relevance effects do not match the persisted relevance judgments/,
@@ -531,7 +657,7 @@ const partialNextActionTamperingCases = [
   {
     name: 'repository-only actions',
     mutate(partial) {
-      const result = partial.timeline[9].result;
+      const result = partial.timeline[10].result;
       result.actions = result.actions.slice(result.relevanceEffects.length);
     },
     error: /actions do not match the relevance-aware downstream output/,
@@ -602,28 +728,36 @@ for (const rerunState of [
       NO_EXECUTABLE_OBSERVATIONS_REASON
     );
     assert.equal(
-      finalized.timeline[9].reason,
-      'Next actions were selected from the persisted repository verdict and verification notes after Playground evidence relevance recorded no successful observations'
-    );
-    assert.equal(
       finalized.timeline[10].reason,
-      'Customer communication guidance was derived from the persisted repository verdict after Playground evidence relevance recorded no successful observations, without adding unsupported commitments'
+      'Next actions consumed the factual Playground relevance skip, operational Root Cause Explorer outcome, repository verdict, and verification notes without manufacturing diagnostic actions'
     );
-    assert.doesNotMatch(
-      finalized.timeline[9].reason,
-      /consumed the persisted scoped Playground relevance judgments/
-    );
-    assert.doesNotMatch(
-      finalized.timeline[10].reason,
-      /consumed the persisted scoped Playground relevance judgments/
-    );
-    assert.equal(finalized.timeline[11].id, ROOT_CAUSE_EXPLORER_STEP_ID);
-    assert.equal(finalized.timeline[11].status, 'skipped');
     assert.equal(
       finalized.timeline[11].reason,
+      'Customer communication guidance consumed the factual Playground relevance skip and operational Root Cause Explorer outcome without manufacturing a behavioural or diagnostic claim'
+    );
+    assert.doesNotMatch(
+      finalized.timeline[10].reason,
+      /consumed the persisted scoped Playground relevance judgments/
+    );
+    assert.doesNotMatch(
+      finalized.timeline[11].reason,
+      /consumed the persisted scoped Playground relevance judgments/
+    );
+    assert.equal(finalized.timeline[9].id, ROOT_CAUSE_EXPLORER_STEP_ID);
+    assert.equal(finalized.timeline[9].status, 'skipped');
+    assert.equal(
+      finalized.timeline[9].reason,
       NO_RERUN_RESPONSE_BODY_EVIDENCE_REASON
     );
-    assert.equal(finalized.timeline[11].result, null);
+    assert.equal(finalized.timeline[9].result, null);
+    assert.deepEqual(
+      finalized.timeline[10].result.rootCauseExplorerEffects,
+      []
+    );
+    assert.deepEqual(
+      finalized.timeline[11].result.rootCauseExplorerEffects,
+      []
+    );
     assert.equal(
       assertLegalVerdictTimelinePhase(finalized).phase,
       VERDICT_PHASE_FINALIZED

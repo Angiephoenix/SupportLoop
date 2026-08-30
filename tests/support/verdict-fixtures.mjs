@@ -11,6 +11,9 @@ import {
 } from '../../scripts/playground-evidence-relevance.mjs';
 import {
   CURRENT_TIMELINE_CONTRACT_VERSION,
+  LEGACY_TIMELINE_CONTRACT_VERSION,
+  OPERATIONAL_ROOT_CAUSE_EXPLORER_TIMELINE_CONTRACT_VERSION,
+  ROOT_CAUSE_EXPLORER_TIMELINE_CONTRACT_VERSION,
 } from '../../scripts/investigation.mjs';
 import {
   STATE_FAILED,
@@ -21,10 +24,12 @@ import {
 import {
   CANONICAL_VERDICT_TIMELINE_STEP_IDS,
   CUSTOMER_COMMUNICATION_STEP_ID,
+  LEGACY_CANONICAL_VERDICT_TIMELINE_STEP_IDS,
   NEXT_BEST_ACTION_STEP_ID,
   NO_EXECUTABLE_OBSERVATIONS_REASON,
   NO_MATCH_REASON,
   PLAYGROUND_EVIDENCE_RELEVANCE_STEP_ID,
+  ROOT_CAUSE_EXPLORER_V2_CANONICAL_VERDICT_TIMELINE_STEP_IDS,
 } from '../../scripts/verdict-timeline.mjs';
 import {
   buildRootCauseExplorerTimelineStep,
@@ -73,10 +78,13 @@ function withCanonicalSequences(timeline) {
   }));
 }
 
-export function makeArtifact(timeline) {
+export function makeArtifact(
+  timeline,
+  { timelineContractVersion = CURRENT_TIMELINE_CONTRACT_VERSION } = {}
+) {
   return {
     schemaVersion: 1,
-    timelineContractVersion: CURRENT_TIMELINE_CONTRACT_VERSION,
+    timelineContractVersion,
     investigation: {
       id: TEST_INVESTIGATION_ID,
       createdAt: TEST_TIME,
@@ -322,6 +330,7 @@ export function makeMatchedCheckpoint({
   reportedState = STATE_RERAN,
   customerState = STATE_RERAN,
   sameCache = true,
+  timelineContractVersion = CURRENT_TIMELINE_CONTRACT_VERSION,
 } = {}) {
   const comparisons = comparisonSteps({
     reportedState,
@@ -329,22 +338,35 @@ export function makeMatchedCheckpoint({
     sameCache,
   });
 
-  return makeArtifact([
-    guidedIntakeStep(),
-    issueMatchingStep(),
-    repositoryStateStep(),
-    matchConfidenceStep(),
-    reportedRerunStep(reportedState),
-    customerRerunStep({ state: customerState, sameCache }),
-    ...comparisons,
-  ]);
+  return makeArtifact(
+    [
+      guidedIntakeStep(),
+      issueMatchingStep(),
+      repositoryStateStep(),
+      matchConfidenceStep(),
+      reportedRerunStep(reportedState),
+      customerRerunStep({ state: customerState, sameCache }),
+      ...comparisons,
+    ],
+    { timelineContractVersion }
+  );
 }
 
-export function makeNoMatchArtifact({ finalized = false } = {}) {
+export function makeNoMatchArtifact({
+  finalized = false,
+  timelineContractVersion = CURRENT_TIMELINE_CONTRACT_VERSION,
+} = {}) {
   const timeline = [guidedIntakeStep(), issueMatchingStep({ matched: false })];
 
   if (finalized) {
-    for (const id of CANONICAL_VERDICT_TIMELINE_STEP_IDS.slice(2)) {
+    const canonicalStepIds =
+      timelineContractVersion === LEGACY_TIMELINE_CONTRACT_VERSION
+        ? LEGACY_CANONICAL_VERDICT_TIMELINE_STEP_IDS
+        : timelineContractVersion ===
+            ROOT_CAUSE_EXPLORER_TIMELINE_CONTRACT_VERSION
+          ? ROOT_CAUSE_EXPLORER_V2_CANONICAL_VERDICT_TIMELINE_STEP_IDS
+          : CANONICAL_VERDICT_TIMELINE_STEP_IDS;
+    for (const id of canonicalStepIds.slice(2)) {
       timeline.push(
         timelineStep(id, {
           status: 'skipped',
@@ -355,7 +377,7 @@ export function makeNoMatchArtifact({ finalized = false } = {}) {
     }
   }
 
-  return makeArtifact(timeline);
+  return makeArtifact(timeline, { timelineContractVersion });
 }
 
 function classifiedJudgment(role) {
@@ -475,7 +497,22 @@ export function appendDownstreamGuidance(
   { includeCommunication = true } = {}
 ) {
   const next = clone(artifact);
-  const relevanceStep = next.timeline[8];
+  const relevanceStep = next.timeline.find(
+    (step) => step.id === PLAYGROUND_EVIDENCE_RELEVANCE_STEP_ID
+  );
+  const operationalRootCauseExplorer =
+    next.timelineContractVersion ===
+    OPERATIONAL_ROOT_CAUSE_EXPLORER_TIMELINE_CONTRACT_VERSION;
+
+  if (operationalRootCauseExplorer) {
+    const rootCauseExplorerStep = buildRootCauseExplorerTimelineStep(
+      next.timeline
+    );
+    next.timeline.push({
+      ...timelineStep(ROOT_CAUSE_EXPLORER_STEP_ID, rootCauseExplorerStep),
+      sequence: next.timeline.length + 1,
+    });
+  }
 
   next.timeline.push({
     ...timelineStep(NEXT_BEST_ACTION_STEP_ID, {
@@ -488,11 +525,22 @@ export function appendDownstreamGuidance(
           stepId: PLAYGROUND_EVIDENCE_RELEVANCE_STEP_ID,
           status: relevanceStep.status,
         },
+        ...(operationalRootCauseExplorer
+          ? {
+              rootCauseExplorer: {
+                stepId: ROOT_CAUSE_EXPLORER_STEP_ID,
+                status: next.timeline[9].status,
+              },
+            }
+          : {}),
       },
       result: {
         actions: [
           'Confirm the customer report matches the issue behaviour.',
         ],
+        ...(operationalRootCauseExplorer
+          ? { rootCauseExplorerEffects: [] }
+          : {}),
       },
     }),
     sequence: next.timeline.length + 1,
@@ -508,11 +556,22 @@ export function appendDownstreamGuidance(
             stepId: PLAYGROUND_EVIDENCE_RELEVANCE_STEP_ID,
             status: relevanceStep.status,
           },
+          ...(operationalRootCauseExplorer
+            ? {
+                rootCauseExplorer: {
+                  stepId: ROOT_CAUSE_EXPLORER_STEP_ID,
+                  status: next.timeline[9].status,
+                },
+              }
+            : {}),
         },
         result: {
           guidance:
             'The repository marks the issue ready for work without indicating that work has started.',
           usersNotifiedNote: null,
+          ...(operationalRootCauseExplorer
+            ? { rootCauseExplorerEffects: [] }
+            : {}),
         },
       }),
       sequence: next.timeline.length + 1,

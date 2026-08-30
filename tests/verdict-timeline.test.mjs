@@ -4,11 +4,14 @@ import test from 'node:test';
 import {
   createInvestigation,
   CURRENT_TIMELINE_CONTRACT_VERSION,
+  ROOT_CAUSE_EXPLORER_TIMELINE_CONTRACT_VERSION,
 } from '../scripts/investigation.mjs';
 import {
   assertLegalVerdictTimelinePhase,
+  CANONICAL_VERDICT_TIMELINE_STEP_IDS,
   LEGACY_CANONICAL_VERDICT_TIMELINE_STEP_IDS,
   NO_MATCH_REASON,
+  ROOT_CAUSE_EXPLORER_V2_CANONICAL_VERDICT_TIMELINE_STEP_IDS,
   VERDICT_PHASE_AWAITING_ROOT_CAUSE_EXPLORER,
   VERDICT_PHASE_AWAITING_RELEVANCE,
   VERDICT_PHASE_FINALIZED,
@@ -16,6 +19,7 @@ import {
   VERDICT_PHASE_NO_MATCH_FINALIZING,
   VERDICT_PHASE_RELEVANCE_COMPLETE,
   VERDICT_PHASE_RELEVANCE_NOT_REQUIRED,
+  VERDICT_PHASE_ROOT_CAUSE_EXPLORER_COMPLETE,
 } from '../scripts/verdict-timeline.mjs';
 import {
   appendCompletedRelevance,
@@ -44,7 +48,7 @@ test('new investigations persist the current Timeline contract version', () => {
     artifact.timelineContractVersion,
     CURRENT_TIMELINE_CONTRACT_VERSION
   );
-  assert.equal(artifact.timelineContractVersion, 2);
+  assert.equal(artifact.timelineContractVersion, 3);
 });
 
 test('recognizes the fresh evidence-collection prefix', () => {
@@ -119,21 +123,21 @@ for (const rerunState of [
   });
 }
 
-test('accepts a valid classified relevance step as relevance complete', () => {
+test('accepts a valid classified relevance step as awaiting operational Root Cause Explorer', () => {
   const artifact = appendCompletedRelevance(makeMatchedCheckpoint());
   const state = assertLegalVerdictTimelinePhase(artifact);
 
-  assert.equal(state.phase, VERDICT_PHASE_RELEVANCE_COMPLETE);
+  assert.equal(state.phase, VERDICT_PHASE_AWAITING_ROOT_CAUSE_EXPLORER);
   assert.equal(state.relevanceStep.status, 'completed');
 });
 
-test('accepts valid all-deferred judgments as relevance complete', () => {
+test('accepts valid all-deferred judgments before operational Root Cause Explorer', () => {
   const artifact = appendCompletedRelevance(makeMatchedCheckpoint(), {
     deferred: true,
   });
   const state = assertLegalVerdictTimelinePhase(artifact);
 
-  assert.equal(state.phase, VERDICT_PHASE_RELEVANCE_COMPLETE);
+  assert.equal(state.phase, VERDICT_PHASE_AWAITING_ROOT_CAUSE_EXPLORER);
   assert.ok(
     state.relevanceStep.result.assessments.every((assessment) =>
       assessment.judgments.every(
@@ -144,7 +148,7 @@ test('accepts valid all-deferred judgments as relevance complete', () => {
   );
 });
 
-test('accepts the factual zero-observation relevance skip', () => {
+test('accepts the factual zero-observation relevance skip before operational Root Cause Explorer', () => {
   const checkpoint = makeMatchedCheckpoint({
     reportedState: STATE_NO_SEARCH,
     customerState: null,
@@ -153,24 +157,29 @@ test('accepts the factual zero-observation relevance skip', () => {
     appendSkippedRelevance(checkpoint)
   );
 
-  assert.equal(state.phase, VERDICT_PHASE_RELEVANCE_COMPLETE);
+  assert.equal(state.phase, VERDICT_PHASE_AWAITING_ROOT_CAUSE_EXPLORER);
   assert.equal(state.relevanceStep.status, 'skipped');
 });
 
-test('recognizes a legal partial downstream prefix as relevance complete', () => {
+test('recognizes a legal v3 partial downstream prefix after Root Cause Explorer', () => {
   const artifact = appendDownstreamGuidance(
     appendCompletedRelevance(makeMatchedCheckpoint()),
     { includeCommunication: false }
   );
   const state = assertLegalVerdictTimelinePhase(artifact);
 
-  assert.equal(state.phase, VERDICT_PHASE_RELEVANCE_COMPLETE);
+  assert.equal(state.phase, VERDICT_PHASE_ROOT_CAUSE_EXPLORER_COMPLETE);
   assert.equal(artifact.timeline.at(-1).id, 'next_best_action');
 });
 
-test('recognizes the complete 11-step Verdict prefix as awaiting Root Cause Explorer', () => {
+test('preserves the complete v2 11-step Verdict prefix as awaiting Root Cause Explorer', () => {
   const artifact = appendDownstreamGuidance(
-    appendCompletedRelevance(makeMatchedCheckpoint())
+    appendCompletedRelevance(
+      makeMatchedCheckpoint({
+        timelineContractVersion:
+          ROOT_CAUSE_EXPLORER_TIMELINE_CONTRACT_VERSION,
+      })
+    )
   );
   const state = assertLegalVerdictTimelinePhase(artifact);
 
@@ -178,13 +187,22 @@ test('recognizes the complete 11-step Verdict prefix as awaiting Root Cause Expl
     state.phase,
     VERDICT_PHASE_AWAITING_ROOT_CAUSE_EXPLORER
   );
-  assert.equal(state.timelineContractVersion, 2);
+  assert.equal(
+    state.timelineContractVersion,
+    ROOT_CAUSE_EXPLORER_TIMELINE_CONTRACT_VERSION
+  );
+  assert.deepEqual(
+    state.canonicalStepIds,
+    ROOT_CAUSE_EXPLORER_V2_CANONICAL_VERDICT_TIMELINE_STEP_IDS
+  );
   assert.equal(artifact.timeline.length, 11);
 });
 
 test('preserves a legacy matched 11-step Timeline as historically finalized', () => {
   const artifact = appendDownstreamGuidance(
-    appendCompletedRelevance(makeMatchedCheckpoint())
+    appendCompletedRelevance(
+      makeMatchedCheckpoint({ timelineContractVersion: 1 })
+    )
   );
   delete artifact.timelineContractVersion;
 
@@ -201,8 +219,10 @@ test('preserves a legacy matched 11-step Timeline as historically finalized', ()
 });
 
 test('preserves a legacy no-match 11-step Timeline as historically finalized', () => {
-  const artifact = makeNoMatchArtifact({ finalized: true });
-  artifact.timeline.pop();
+  const artifact = makeNoMatchArtifact({
+    finalized: true,
+    timelineContractVersion: 1,
+  });
   delete artifact.timelineContractVersion;
 
   const state = assertLegalVerdictTimelinePhase(artifact);
@@ -217,16 +237,18 @@ test('preserves a legacy no-match 11-step Timeline as historically finalized', (
   assert.equal(artifact.timeline.length, 11);
 });
 
-test('recognizes all 12 canonical matched steps as finalized', () => {
-  const artifact = appendRootCauseExplorer(
-    appendDownstreamGuidance(
-      appendCompletedRelevance(makeMatchedCheckpoint())
-    )
+test('recognizes all 12 canonical v3 matched steps as finalized', () => {
+  const artifact = appendDownstreamGuidance(
+    appendCompletedRelevance(makeMatchedCheckpoint())
   );
   const state = assertLegalVerdictTimelinePhase(artifact);
 
   assert.equal(state.phase, VERDICT_PHASE_FINALIZED);
   assert.equal(artifact.timeline.length, 12);
+  assert.deepEqual(
+    artifact.timeline.map((step) => step.id),
+    CANONICAL_VERDICT_TIMELINE_STEP_IDS
+  );
   assert.equal(state.rootCauseExplorerStep.status, 'completed');
 });
 
@@ -359,10 +381,8 @@ test('rejects historical relevance insertion before response comparison', () => 
 });
 
 test('rejects steps appended after finalization', () => {
-  const artifact = appendRootCauseExplorer(
-    appendDownstreamGuidance(
-      appendCompletedRelevance(makeMatchedCheckpoint())
-    )
+  const artifact = appendDownstreamGuidance(
+    appendCompletedRelevance(makeMatchedCheckpoint())
   );
   const extra = clone(artifact.timeline.at(-1));
   extra.sequence = 13;

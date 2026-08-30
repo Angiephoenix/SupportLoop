@@ -10,6 +10,7 @@ import { pathToFileURL } from 'node:url';
 import {
   displayPath,
   loadInvestigation,
+  OPERATIONAL_ROOT_CAUSE_EXPLORER_TIMELINE_CONTRACT_VERSION,
   printTimelineView,
 } from './investigation.mjs';
 import {
@@ -22,7 +23,11 @@ import {
   assertLegalVerdictTimelinePhase,
   VERDICT_PHASE_AWAITING_ROOT_CAUSE_EXPLORER,
   VERDICT_PHASE_FINALIZED,
+  VERDICT_PHASE_ROOT_CAUSE_EXPLORER_COMPLETE,
 } from './verdict-timeline.mjs';
+import {
+  assertFinalizedV3DownstreamConsumption,
+} from './verdict-downstream-consumption.mjs';
 
 function parseArgs(argv) {
   let investigationPath = null;
@@ -69,12 +74,16 @@ async function main() {
         `--replay requires ${VERDICT_PHASE_FINALIZED} phase; current phase is ${phase.phase}`
       );
     }
-    const step = investigationState.artifact.timeline.at(-1);
-    if (step.id !== ROOT_CAUSE_EXPLORER_STEP_ID) {
+    const rootCauseExplorerSteps =
+      investigationState.artifact.timeline.filter(
+        (entry) => entry.id === ROOT_CAUSE_EXPLORER_STEP_ID
+      );
+    if (rootCauseExplorerSteps.length !== 1) {
       throw new Error(
         'finalized legacy Timeline has no persisted Root Cause Explorer result; replay requires a separate explicit migration or re-analysis contract'
       );
     }
+    const [step] = rootCauseExplorerSteps;
     const replay =
       phase.matchedIssue === null
         ? {
@@ -84,8 +93,24 @@ async function main() {
             investigationState.artifact.timeline,
             step
           );
+    if (
+      phase.timelineContractVersion ===
+      OPERATIONAL_ROOT_CAUSE_EXPLORER_TIMELINE_CONTRACT_VERSION
+    ) {
+      assertFinalizedV3DownstreamConsumption(
+        investigationState.artifact
+      );
+    }
     printRootCauseExplorerTimelineResult(step);
     console.log('\nHistorical replay validation passed.');
+    if (
+      phase.timelineContractVersion ===
+      OPERATIONAL_ROOT_CAUSE_EXPLORER_TIMELINE_CONTRACT_VERSION
+    ) {
+      console.log(
+        'Operational downstream consumption validation passed.'
+      );
+    }
     console.log(`Investigation: ${displayPath(investigationState.filePath)}`);
     console.log(
       `Exact historical knowledge versions: ${replay.historicalKnowledge.length}`
@@ -110,12 +135,15 @@ async function main() {
   const entry = await recordRootCauseExplorerTimelineStep(
     investigationState
   );
-  const finalized = assertLegalVerdictTimelinePhase(
+  const nextPhase = assertLegalVerdictTimelinePhase(
     investigationState.artifact
   );
-  if (finalized.phase !== VERDICT_PHASE_FINALIZED) {
+  if (
+    nextPhase.phase !== VERDICT_PHASE_FINALIZED &&
+    nextPhase.phase !== VERDICT_PHASE_ROOT_CAUSE_EXPLORER_COMPLETE
+  ) {
     throw new Error(
-      'Root Cause Explorer did not reach the finalized Timeline phase'
+      'Root Cause Explorer did not reach a legal post-exploration Timeline phase'
     );
   }
 
@@ -127,6 +155,13 @@ async function main() {
   printTimelineView(investigationState.artifact, {
     filePath: investigationState.filePath,
   });
+  if (nextPhase.phase === VERDICT_PHASE_ROOT_CAUSE_EXPLORER_COMPLETE) {
+    const resumeFlag =
+      nextPhase.relevanceStep?.status === 'completed' ? ' --resume' : '';
+    console.log(
+      `\nContinue the investigation with:\nnode scripts/verdict.mjs --investigation '${displayPath(investigationState.filePath)}'${resumeFlag}`
+    );
+  }
 }
 
 const isDirectRun =

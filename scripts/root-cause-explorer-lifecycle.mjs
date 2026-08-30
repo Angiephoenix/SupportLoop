@@ -33,7 +33,12 @@ import {
   OUTCOME_INSUFFICIENT_DIAGNOSTIC_EVIDENCE,
   validateApprovedDiagnosticKnowledge,
 } from './root-cause-explorer.mjs';
-import { STATE_RERAN } from './rerun.mjs';
+import {
+  SOURCE_CACHE,
+  SOURCE_FIXTURE,
+  SOURCE_LIVE,
+  STATE_RERAN,
+} from './rerun.mjs';
 
 export const ROOT_CAUSE_EXPLORER_STEP_ID = 'root_cause_explorer';
 export const ROOT_CAUSE_EXPLORER_TIMELINE_SCHEMA_VERSION = 1;
@@ -741,8 +746,110 @@ export async function recordRootCauseExplorerTimelineStep(
   );
 }
 
+const MAX_RENDERED_FACT_CHARACTERS = 500;
+
+function boundedDisplay(value) {
+  const text = String(value);
+  if (text.length <= MAX_RENDERED_FACT_CHARACTERS) return text;
+  return `${text.slice(0, MAX_RENDERED_FACT_CHARACTERS)}… [display truncated; exact fact remains persisted]`;
+}
+
+function renderLocator(locator) {
+  if (locator?.kind === 'json_pointer') {
+    return `JSON Pointer ${locator.pointer}`;
+  }
+  if (locator?.kind === 'utf8_byte_range') {
+    return `UTF-8 bytes ${locator.startByte}-${locator.endByte}`;
+  }
+  if (locator?.kind === 'whole_body') return 'whole response body';
+  return 'unknown locator';
+}
+
+function renderObservedValue(observedValue) {
+  if (observedValue?.kind === 'json_value') {
+    return boundedDisplay(observedValue.exactJson);
+  }
+  if (observedValue?.kind === 'text') {
+    return boundedDisplay(JSON.stringify(observedValue.text));
+  }
+  return '(unavailable)';
+}
+
+function renderResponseEvidenceRef(reference) {
+  if (reference?.source === 'rerun_timeline') {
+    return `${reference.responseOwnerStepId} | cache ${reference.cacheKey}`;
+  }
+  if (reference?.source === 'external') {
+    return `external evidence ${reference.evidenceId}`;
+  }
+  return 'unknown response evidence';
+}
+
+function renderedFreshness(servedFrom) {
+  if (servedFrom === SOURCE_LIVE) return 'live response';
+  if (servedFrom === SOURCE_CACHE) return 'fresh local cache';
+  if (servedFrom === `${SOURCE_CACHE} (stale)`) {
+    return 'stale local cache; historical limitation applies';
+  }
+  if (servedFrom === SOURCE_FIXTURE) {
+    return 'committed fixture; test or demo provenance only';
+  }
+  return 'unknown freshness';
+}
+
+function evidenceForRenderedExploration(step, exploration) {
+  const expected = responseReferenceKey(exploration.responseEvidenceRef);
+  const matches = step.inputs.responseBodyEvidence.filter(
+    (evidence) =>
+      responseReferenceKey(evidence.responseEvidenceRef) === expected
+  );
+  if (matches.length !== 1) {
+    throw new Error(
+      'Root Cause Explorer rendering requires one persisted evidence value per exploration'
+    );
+  }
+  return matches[0];
+}
+
+function renderRequestBinding(binding) {
+  const reference = binding.requestReference;
+  if (!reference) return binding.status;
+  return `${binding.status} | ${reference.timelineStepId} | cache ${reference.cacheKey}`;
+}
+
+function printExplorationProvenance(step, exploration) {
+  const evidence = evidenceForRenderedExploration(step, exploration);
+  const provenance = evidence.provenance;
+  const completeness =
+    evidence.representation.truncation.sourceCompleteness;
+  console.log('Evidence provenance:');
+  console.log(
+    `- source: ${provenance.origin.servedFrom ?? 'unknown'} | ${renderedFreshness(provenance.origin.servedFrom)}`
+  );
+  console.log(
+    `- received: ${provenance.receivedAt} | captured: ${provenance.capturedAt ?? 'unknown'} (${provenance.captureTimeBasis})`
+  );
+  console.log(
+    `- request binding: ${renderRequestBinding(provenance.requestBinding)}`
+  );
+  console.log(
+    `- source completeness: ${completeness.status} (${completeness.basis})`
+  );
+
+  console.log('Diagnostic knowledge provenance:');
+  if (exploration.diagnosticKnowledge.length === 0) {
+    console.log('- none');
+    return;
+  }
+  for (const knowledge of exploration.diagnosticKnowledge) {
+    console.log(
+      `- ${knowledge.knowledgeId}:${knowledge.version} | ${knowledge.source.kind} ${knowledge.source.reference} | approved ${knowledge.approval.approvedAt} by ${knowledge.approval.approvedBy}`
+    );
+  }
+}
+
 export function printRootCauseExplorerTimelineResult(step) {
-  console.log('\n=== 8. ROOT CAUSE EXPLORER ===\n');
+  console.log('\n=== ROOT CAUSE EXPLORER ===\n');
   if (step.status === TIMELINE_STATUS_SKIPPED) {
     console.log(step.reason);
     return;
@@ -765,5 +872,59 @@ export function printRootCauseExplorerTimelineResult(step) {
   } else {
     console.log(`Outcome: ${OUTCOME_BRANCHES_IDENTIFIED}`);
   }
+
+  for (const [index, exploration] of step.result.explorations.entries()) {
+    console.log(`\nResponse evidence ${index + 1}: ${renderResponseEvidenceRef(exploration.responseEvidenceRef)}`);
+    console.log(`Outcome: ${exploration.outcome}`);
+    printExplorationProvenance(step, exploration);
+
+    console.log('Observable facts:');
+    if (exploration.observableFacts.length === 0) {
+      console.log('- none');
+    } else {
+      for (const fact of exploration.observableFacts) {
+        console.log(
+          `- ${fact.factId} | ${renderLocator(fact.locator)} | ${renderObservedValue(fact.observedValue)}`
+        );
+      }
+    }
+
+    console.log('Evidence gaps:');
+    if (exploration.evidenceGaps.length === 0) {
+      console.log('- none');
+    } else {
+      for (const gap of exploration.evidenceGaps) {
+        console.log(
+          `- ${gap.gapId} | ${renderLocator(gap.locator)} | ${gap.reason}`
+        );
+      }
+    }
+
+    console.log('Diagnostic branches:');
+    if (exploration.diagnosticBranches.length === 0) {
+      console.log('- none');
+    } else {
+      for (const branch of exploration.diagnosticBranches) {
+        console.log(`- ${branch.title} (${branch.branchId})`);
+        console.log(`  ${branch.description}`);
+        console.log(
+          `  facts: ${branch.observableFactRefs.join(', ')} | knowledge: ${branch.diagnosticKnowledgeRefs.join(', ')}`
+        );
+      }
+    }
+
+    console.log('Discriminating checks:');
+    if (exploration.discriminatingChecks.length === 0) {
+      console.log('- none');
+    } else {
+      for (const check of exploration.discriminatingChecks) {
+        console.log(`- ${check.instruction} (${check.checkId})`);
+        console.log(
+          `  branches: ${check.distinguishesBranchIds.join(', ')} | evidence gaps: ${check.support.evidenceGapRefs.join(', ') || 'none'}`
+        );
+      }
+    }
+  }
+
   console.log('Root Cause Explorer proposes diagnostic branches. The CSE determines the root cause.');
 }

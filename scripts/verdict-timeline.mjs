@@ -8,6 +8,7 @@
 
 import {
   LEGACY_TIMELINE_CONTRACT_VERSION,
+  OPERATIONAL_ROOT_CAUSE_EXPLORER_TIMELINE_CONTRACT_VERSION,
   ROOT_CAUSE_EXPLORER_TIMELINE_CONTRACT_VERSION,
   TIMELINE_STATUS_COMPLETED,
   TIMELINE_STATUS_FAILED,
@@ -59,9 +60,11 @@ export const VERDICT_PHASE_RELEVANCE_COMPLETE =
   'relevance_complete';
 export const VERDICT_PHASE_AWAITING_ROOT_CAUSE_EXPLORER =
   'awaiting_root_cause_explorer';
+export const VERDICT_PHASE_ROOT_CAUSE_EXPLORER_COMPLETE =
+  'root_cause_explorer_complete';
 export const VERDICT_PHASE_FINALIZED = 'finalized';
 
-export const CANONICAL_VERDICT_TIMELINE_STEP_IDS = Object.freeze([
+const EVIDENCE_AND_RELEVANCE_STEP_IDS = [
   GUIDED_INTAKE_STEP_ID,
   ISSUE_MATCHING_STEP_ID,
   REPOSITORY_STATE_STEP_ID,
@@ -71,13 +74,26 @@ export const CANONICAL_VERDICT_TIMELINE_STEP_IDS = Object.freeze([
   REQUEST_COMPARISON_STEP_ID,
   RESPONSE_COMPARISON_STEP_ID,
   PLAYGROUND_EVIDENCE_RELEVANCE_STEP_ID,
+];
+
+export const LEGACY_CANONICAL_VERDICT_TIMELINE_STEP_IDS = Object.freeze([
+  ...EVIDENCE_AND_RELEVANCE_STEP_IDS,
   NEXT_BEST_ACTION_STEP_ID,
   CUSTOMER_COMMUNICATION_STEP_ID,
-  ROOT_CAUSE_EXPLORER_STEP_ID,
 ]);
-export const LEGACY_CANONICAL_VERDICT_TIMELINE_STEP_IDS = Object.freeze(
-  CANONICAL_VERDICT_TIMELINE_STEP_IDS.slice(0, -1)
-);
+
+export const ROOT_CAUSE_EXPLORER_V2_CANONICAL_VERDICT_TIMELINE_STEP_IDS =
+  Object.freeze([
+    ...LEGACY_CANONICAL_VERDICT_TIMELINE_STEP_IDS,
+    ROOT_CAUSE_EXPLORER_STEP_ID,
+  ]);
+
+export const CANONICAL_VERDICT_TIMELINE_STEP_IDS = Object.freeze([
+  ...EVIDENCE_AND_RELEVANCE_STEP_IDS,
+  ROOT_CAUSE_EXPLORER_STEP_ID,
+  NEXT_BEST_ACTION_STEP_ID,
+  CUSTOMER_COMMUNICATION_STEP_ID,
+]);
 
 const TERMINAL_TIMELINE_STATUSES = new Set([
   TIMELINE_STATUS_COMPLETED,
@@ -121,7 +137,9 @@ function resolveTimelineContractVersion(artifact) {
   }
   if (
     version !== LEGACY_TIMELINE_CONTRACT_VERSION &&
-    version !== ROOT_CAUSE_EXPLORER_TIMELINE_CONTRACT_VERSION
+    version !== ROOT_CAUSE_EXPLORER_TIMELINE_CONTRACT_VERSION &&
+    version !==
+      OPERATIONAL_ROOT_CAUSE_EXPLORER_TIMELINE_CONTRACT_VERSION
   ) {
     throw new Error(`unsupported Timeline contract version: ${version}`);
   }
@@ -129,9 +147,13 @@ function resolveTimelineContractVersion(artifact) {
 }
 
 function canonicalStepIdsForContract(version) {
-  return version === LEGACY_TIMELINE_CONTRACT_VERSION
-    ? LEGACY_CANONICAL_VERDICT_TIMELINE_STEP_IDS
-    : CANONICAL_VERDICT_TIMELINE_STEP_IDS;
+  if (version === LEGACY_TIMELINE_CONTRACT_VERSION) {
+    return LEGACY_CANONICAL_VERDICT_TIMELINE_STEP_IDS;
+  }
+  if (version === ROOT_CAUSE_EXPLORER_TIMELINE_CONTRACT_VERSION) {
+    return ROOT_CAUSE_EXPLORER_V2_CANONICAL_VERDICT_TIMELINE_STEP_IDS;
+  }
+  return CANONICAL_VERDICT_TIMELINE_STEP_IDS;
 }
 
 function assertTerminalStep(step, index, canonicalStepIds) {
@@ -282,13 +304,42 @@ function assertCompletedRelevance(step, observations) {
   assertValidPlaygroundEvidenceRelevanceResult(observations, step.result);
 }
 
-function assertDownstreamPrefix(timeline) {
+function assertPostRelevancePrefix(timeline, timelineContractVersion) {
+  if (
+    timelineContractVersion ===
+    OPERATIONAL_ROOT_CAUSE_EXPLORER_TIMELINE_CONTRACT_VERSION
+  ) {
+    const rootCauseExplorerStep = timeline[9] ?? null;
+    if (rootCauseExplorerStep) {
+      assertValidRootCauseExplorerTimelineStep(
+        timeline,
+        rootCauseExplorerStep
+      );
+    }
+    if (timeline.length >= 11) {
+      assertCompleted(timeline[10], NEXT_BEST_ACTION_STEP_ID);
+    }
+    if (timeline.length >= 12) {
+      assertCompleted(timeline[11], CUSTOMER_COMMUNICATION_STEP_ID);
+    }
+    return rootCauseExplorerStep;
+  }
+
   if (timeline.length >= 10) {
     assertCompleted(timeline[9], NEXT_BEST_ACTION_STEP_ID);
   }
   if (timeline.length >= 11) {
     assertCompleted(timeline[10], CUSTOMER_COMMUNICATION_STEP_ID);
   }
+
+  const rootCauseExplorerStep = timeline[11] ?? null;
+  if (rootCauseExplorerStep) {
+    assertValidRootCauseExplorerTimelineStep(
+      timeline,
+      rootCauseExplorerStep
+    );
+  }
+  return rootCauseExplorerStep;
 }
 
 // Returns a factual phase description without changing the artifact. Relevance
@@ -387,7 +438,10 @@ export function assertLegalVerdictTimelinePhase(artifact) {
     assertSkippedRelevance(relevanceStep);
   }
 
-  assertDownstreamPrefix(timeline);
+  const rootCauseExplorerStep = assertPostRelevancePrefix(
+    timeline,
+    timelineContractVersion
+  );
 
   if (
     timelineContractVersion === LEGACY_TIMELINE_CONTRACT_VERSION &&
@@ -403,7 +457,10 @@ export function assertLegalVerdictTimelinePhase(artifact) {
     };
   }
 
-  if (timeline.length === 11) {
+  if (
+    timelineContractVersion === ROOT_CAUSE_EXPLORER_TIMELINE_CONTRACT_VERSION &&
+    timeline.length === 11
+  ) {
     return {
       ...phaseMetadata,
       phase: VERDICT_PHASE_AWAITING_ROOT_CAUSE_EXPLORER,
@@ -414,12 +471,32 @@ export function assertLegalVerdictTimelinePhase(artifact) {
     };
   }
 
-  const rootCauseExplorerStep = timeline[11] ?? null;
-  if (rootCauseExplorerStep) {
-    assertValidRootCauseExplorerTimelineStep(
-      timeline,
-      rootCauseExplorerStep
-    );
+  if (
+    timelineContractVersion ===
+    OPERATIONAL_ROOT_CAUSE_EXPLORER_TIMELINE_CONTRACT_VERSION
+  ) {
+    if (timeline.length === 9) {
+      return {
+        ...phaseMetadata,
+        phase: VERDICT_PHASE_AWAITING_ROOT_CAUSE_EXPLORER,
+        matchedIssue,
+        observations,
+        relevanceStep,
+        rootCauseExplorerStep: null,
+      };
+    }
+
+    return {
+      ...phaseMetadata,
+      phase:
+        timeline.length === canonicalStepIds.length
+          ? VERDICT_PHASE_FINALIZED
+          : VERDICT_PHASE_ROOT_CAUSE_EXPLORER_COMPLETE,
+      matchedIssue,
+      observations,
+      relevanceStep,
+      rootCauseExplorerStep,
+    };
   }
 
   return {
