@@ -33,6 +33,9 @@ import {
   ROOT_CAUSE_EXPLORER_STEP_ID,
 } from '../scripts/root-cause-explorer-lifecycle.mjs';
 import {
+  loadRepositoryDiagnosticKnowledgeRegistry,
+} from '../scripts/diagnostic-knowledge-registry.mjs';
+import {
   clone,
   guidedIntakeStep,
   makeArtifact,
@@ -358,10 +361,20 @@ test('validate, persist, and resume is read-only then exactly-once and replay-on
     finalized.timeline[11].result.explorations[0].outcome,
     'insufficient_diagnostic_evidence'
   );
+  const [activeKnowledge] =
+    loadRepositoryDiagnosticKnowledgeRegistry().approvedKnowledge;
   assert.deepEqual(
     finalized.timeline[11].inputs.diagnosticKnowledgeSelection
       .selectedKnowledge,
-    []
+    [
+      {
+        knowledgeId: activeKnowledge.knowledgeId,
+        version: activeKnowledge.version,
+        approvedContentSha256:
+          activeKnowledge.approval.approvedContentSha256,
+        lifecycleStateAtExecution: 'active',
+      },
+    ]
   );
   await assertPathAbsent(path.join(workingDirectory, 'data'));
 

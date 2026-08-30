@@ -2,13 +2,74 @@
   "schemaVersion": 1,
   "kind": "repository_diagnostic_knowledge_registry",
   "registryId": "supportloop_repository_diagnostic_knowledge",
-  "registryVersion": "1",
+  "registryVersion": "2",
   "governance": {
     "policyVersion": "1",
-    "approvers": [],
-    "sources": []
+    "approvers": [
+      {
+        "approverId": "approver_4f3b8e1c2a7d9056",
+        "authority": "diagnostic_knowledge_approver",
+        "authorizedFrom": "2026-08-27T00:00:00.000Z",
+        "authorizedUntil": null
+      }
+    ],
+    "sources": [
+      {
+        "sourceId": "source_5a7c2e9d14b8063f",
+        "kind": "approved_rule",
+        "reference": "repo://knowledge/sources/serpapi-spelling-fix-result-state-v1.md",
+        "sha256": "d64b5bf27f98820651776bbb20d8f0db8c548ee0c4651f8689b008a7e49155ab",
+        "trustedFrom": "2026-08-27T00:00:00.000Z",
+        "trustedUntil": null
+      }
+    ]
   },
-  "records": [],
+  "records": [
+    {
+      "knowledgeId": "knowledge_8c1e4f7a2d9b3056",
+      "version": "1",
+      "sourceId": "source_5a7c2e9d14b8063f",
+      "approval": {
+        "approvedBy": "approver_4f3b8e1c2a7d9056",
+        "approvedAt": "2026-08-27T14:00:00.000Z",
+        "approvedContentSha256": "9505c73b5e5511a7c443cefff1afe2c96b14d4e60f554634eb77d7969c353b01"
+      },
+      "factRules": [
+        {
+          "factId": "fact_6d2a9f1c8e4b5073",
+          "locator": {
+            "kind": "json_pointer",
+            "pointer": "/search_information/organic_results_state"
+          }
+        }
+      ],
+      "branchRules": [
+        {
+          "branchId": "branch_7e3b0a2d9c5f8164",
+          "template": "response_data_or_shape",
+          "conditions": [
+            {
+              "factId": "fact_6d2a9f1c8e4b5073",
+              "operator": "text_equals",
+              "expected": "Some results for exact spelling but showing fixed spelling"
+            }
+          ]
+        }
+      ],
+      "checkRules": [
+        {
+          "checkId": "check_9f4c1b3e0d6a8275",
+          "template": "capture_complete_response",
+          "distinguishesBranchIds": [
+            "branch_7e3b0a2d9c5f8164"
+          ],
+          "evidenceGapRefs": [
+            "source_completeness"
+          ]
+        }
+      ]
+    }
+  ],
   "lifecycle": [],
-  "registryContentSha256": "8191478c3cebaa20c9db89f5c72f9116396b7704653591f3b574ca0a0c292921"
+  "registryContentSha256": "4f836c5e3212f47ae3901b30979760dde52711866008ef768030bfa49b87e027"
 }

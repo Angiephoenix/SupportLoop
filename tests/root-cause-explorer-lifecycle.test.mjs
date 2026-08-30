@@ -27,7 +27,9 @@ import {
   DIAGNOSTIC_KNOWLEDGE_DECISION_SOURCE,
   DIAGNOSTIC_KNOWLEDGE_KIND,
   DIAGNOSTIC_KNOWLEDGE_SCHEMA_VERSION,
+  GAP_SOURCE_COMPLETENESS,
   KNOWLEDGE_SOURCE_OFFICIAL_DOCUMENTATION,
+  OUTCOME_BRANCHES_IDENTIFIED,
   OUTCOME_INSUFFICIENT_DIAGNOSTIC_EVIDENCE,
   PREDICATE_EXISTS,
 } from '../scripts/root-cause-explorer.mjs';
@@ -36,6 +38,7 @@ import {
   RESPONSE_BODY_SOURCE_RERUN_TIMELINE,
 } from '../scripts/response-body-evidence.mjs';
 import {
+  loadRepositoryDiagnosticKnowledgeRegistry,
   REPOSITORY_DIAGNOSTIC_KNOWLEDGE_REGISTRY_ID,
 } from '../scripts/diagnostic-knowledge-registry.mjs';
 import {
@@ -57,6 +60,18 @@ import {
 
 const REPO_ROOT = fileURLToPath(new URL('..', import.meta.url));
 const REGISTRY_SHA256 = '8'.repeat(64);
+const SPELLING_FIX_RESULT_STATE =
+  'Some results for exact spelling but showing fixed spelling';
+const EXACT_SPELLING_RESULT_STATE = 'Results for exact spelling';
+
+function selectedKnowledgeEntry(record) {
+  return {
+    knowledgeId: record.knowledgeId,
+    version: record.version,
+    approvedContentSha256: record.approval.approvedContentSha256,
+    lifecycleStateAtExecution: 'active',
+  };
+}
 
 function noCreditEnvironment() {
   const env = { ...process.env };
@@ -119,7 +134,7 @@ async function assertPathAbsent(filePath) {
 
 async function makeTempCase(t, name) {
   const workingDirectory = await mkdtemp(
-    path.join(tmpdir(), `supportloop-slice-11-${name}-`)
+    path.join(tmpdir(), `supportloop-slice-12-${name}-`)
   );
   t.after(async () => {
     await rm(workingDirectory, { recursive: true, force: true });
@@ -242,11 +257,13 @@ function resolvedKnowledge(record, state) {
   };
 }
 
-test('Verdict persists empty-registry Root Cause Explorer and replay validates read-only from an isolated cwd', async (t) => {
+test('Verdict persists the first governed selection for a non-matching response and replays read-only from an isolated cwd', async (t) => {
   const { workingDirectory, investigationPath } = await makeTempCase(
     t,
-    'empty-registry-replay'
+    'governed-non-match-replay'
   );
+  const [activeKnowledge] =
+    loadRepositoryDiagnosticKnowledgeRegistry().approvedKnowledge;
   await writeJson(
     investigationPath,
     appendCompletedRelevance(makeMatchedCheckpoint())
@@ -290,7 +307,7 @@ test('Verdict persists empty-registry Root Cause Explorer and replay validates r
   );
   assert.deepEqual(
     step.inputs.diagnosticKnowledgeSelection.selectedKnowledge,
-    []
+    [selectedKnowledgeEntry(activeKnowledge)]
   );
   assert.deepEqual(
     Object.keys(step.inputs.diagnosticKnowledgeSelection),
@@ -307,7 +324,12 @@ test('Verdict persists empty-registry Root Cause Explorer and replay validates r
     step.result.explorations[0].outcome,
     OUTCOME_INSUFFICIENT_DIAGNOSTIC_EVIDENCE
   );
-  assert.deepEqual(step.result.explorations[0].diagnosticKnowledge, []);
+  assert.equal(
+    step.result.explorations[0].diagnosticKnowledge[0].knowledgeId,
+    activeKnowledge.knowledgeId
+  );
+  assert.deepEqual(step.result.explorations[0].diagnosticBranches, []);
+  assert.deepEqual(step.result.explorations[0].discriminatingChecks, []);
   assert.doesNotMatch(JSON.stringify(step), /rootCause|likelyRootCause/);
 
   const beforeReplay = await readFile(investigationPath, 'utf8');
@@ -318,11 +340,123 @@ test('Verdict persists empty-registry Root Cause Explorer and replay validates r
   );
   assertSucceeded(replay);
   assert.match(replay.stdout, /Historical replay validation passed/);
-  assert.match(replay.stdout, /Exact historical knowledge versions: 0/);
+  assert.match(replay.stdout, /Exact historical knowledge versions: 1/);
   assert.match(replay.stdout, /was not modified/);
   assert.equal(await readFile(investigationPath, 'utf8'), beforeReplay);
   await assertPathAbsent(path.join(workingDirectory, 'data'));
   await assertPathAbsent(path.join(workingDirectory, 'knowledge'));
+});
+
+test('the first governed spelling-fix rule flows through the canonical lifecycle, rejects a nearby success response, and replays exact version 1', async (t) => {
+  const registry = loadRepositoryDiagnosticKnowledgeRegistry();
+  assert.equal(registry.approvedKnowledge.length, 1);
+  const [activeKnowledge] = registry.approvedKnowledge;
+  const [factRule] = activeKnowledge.factRules;
+  const [branchRule] = activeKnowledge.branchRules;
+  const [checkRule] = activeKnowledge.checkRules;
+
+  async function runCase(name, organicResultsState) {
+    const { workingDirectory, investigationPath } = await makeTempCase(
+      t,
+      name
+    );
+    const artifact = appendCompletedRelevance(makeMatchedCheckpoint());
+    artifact.timeline[4].result.result.result = {
+      search_metadata: { status: 'Success' },
+      search_information: {
+        organic_results_state: organicResultsState,
+      },
+      organic_results: [{ position: 1 }],
+    };
+    await writeJson(investigationPath, artifact);
+
+    const verdict = runCli(
+      'verdict.mjs',
+      ['--investigation', investigationPath, '--resume'],
+      { cwd: workingDirectory }
+    );
+    assertSucceeded(verdict);
+
+    const finalized = await readJson(investigationPath);
+    const step = finalized.timeline[11];
+    assert.deepEqual(
+      step.inputs.diagnosticKnowledgeSelection.selectedKnowledge,
+      [selectedKnowledgeEntry(activeKnowledge)]
+    );
+    assert.equal(step.result.explorations.length, 1);
+    const [exploration] = step.result.explorations;
+    assert.equal(exploration.observableFacts.length, 1);
+    assert.equal(exploration.observableFacts[0].factId, factRule.factId);
+    assert.equal(
+      exploration.observableFacts[0].observedValue.scalar,
+      organicResultsState
+    );
+    assert.equal(
+      exploration.diagnosticKnowledge[0].knowledgeId,
+      activeKnowledge.knowledgeId
+    );
+    assert.equal(
+      exploration.diagnosticKnowledge[0].version,
+      activeKnowledge.version
+    );
+    return { finalized, investigationPath, workingDirectory, exploration };
+  }
+
+  const matching = await runCase(
+    'spelling-fix-state-match',
+    SPELLING_FIX_RESULT_STATE
+  );
+  assert.equal(matching.exploration.outcome, OUTCOME_BRANCHES_IDENTIFIED);
+  assert.deepEqual(
+    matching.exploration.diagnosticBranches.map((branch) => branch.branchId),
+    [branchRule.branchId]
+  );
+  assert.deepEqual(
+    matching.exploration.discriminatingChecks.map((check) => check.checkId),
+    [checkRule.checkId]
+  );
+  assert.deepEqual(
+    matching.exploration.discriminatingChecks[0].support.evidenceGapRefs,
+    [GAP_SOURCE_COMPLETENESS]
+  );
+  assert.equal(
+    matching.finalized.timeline[11].result.summary.diagnosticBranchCount,
+    1
+  );
+  assert.equal(
+    matching.finalized.timeline[11].result.summary.discriminatingCheckCount,
+    1
+  );
+
+  const beforeReplay = await readFile(matching.investigationPath, 'utf8');
+  const replay = runCli(
+    'root-cause-explorer-cli.mjs',
+    ['--investigation', matching.investigationPath, '--replay'],
+    { cwd: matching.workingDirectory }
+  );
+  assertSucceeded(replay);
+  assert.match(replay.stdout, /Historical replay validation passed/);
+  assert.match(replay.stdout, /Exact historical knowledge versions: 1/);
+  assert.match(replay.stdout, /was not modified/);
+  assert.equal(
+    await readFile(matching.investigationPath, 'utf8'),
+    beforeReplay
+  );
+
+  const nearby = await runCase(
+    'exact-spelling-state-non-match',
+    EXACT_SPELLING_RESULT_STATE
+  );
+  assert.equal(
+    nearby.exploration.outcome,
+    OUTCOME_INSUFFICIENT_DIAGNOSTIC_EVIDENCE
+  );
+  assert.deepEqual(nearby.exploration.diagnosticBranches, []);
+  assert.deepEqual(nearby.exploration.discriminatingChecks, []);
+  assert.doesNotMatch(
+    JSON.stringify(nearby.finalized.timeline[11]),
+    /rootCause|likelyRootCause/
+  );
 });
 
 test('the lifecycle CLI recovers an interrupted 11-step prefix by appending only Root Cause Explorer', async (t) => {

@@ -243,10 +243,45 @@ function governedHistoryRegistry() {
   }));
 }
 
-test('loads only the committed empty registry from an isolated cwd', () => {
+test('loads only the committed first governed record from an isolated cwd', () => {
   const direct = loadRepositoryDiagnosticKnowledgeRegistry();
-  assert.deepEqual(direct.approvedKnowledge, []);
-  assert.equal(direct.registryVersion, '1');
+  assert.equal(direct.registryVersion, '2');
+  assert.equal(direct.approvedKnowledge.length, 1);
+
+  const [approved] = direct.approvedKnowledge;
+  assert.equal(approved.knowledgeId, 'knowledge_8c1e4f7a2d9b3056');
+  assert.equal(approved.version, '1');
+  assert.deepEqual(approved.source, {
+    kind: 'approved_rule',
+    reference:
+      'repo://knowledge/sources/serpapi-spelling-fix-result-state-v1.md',
+    sha256:
+      'd64b5bf27f98820651776bbb20d8f0db8c548ee0c4651f8689b008a7e49155ab',
+  });
+  assert.deepEqual(approved.factRules, [
+    {
+      factId: 'fact_6d2a9f1c8e4b5073',
+      locator: {
+        kind: LOCATOR_JSON_POINTER,
+        pointer: '/search_information/organic_results_state',
+      },
+    },
+  ]);
+  assert.deepEqual(approved.branchRules[0].conditions, [
+    {
+      factId: 'fact_6d2a9f1c8e4b5073',
+      operator: 'text_equals',
+      expected:
+        'Some results for exact spelling but showing fixed spelling',
+    },
+  ]);
+  assert.equal(
+    approved.branchRules[0].title,
+    'Response data or shape branch'
+  );
+  assert.deepEqual(approved.checkRules[0].evidenceGapRefs, [
+    GAP_SOURCE_COMPLETENESS,
+  ]);
 
   const isolated = mkdtempSync(join(tmpdir(), 'supportloop-registry-'));
   const moduleUrl = new URL(
@@ -276,7 +311,7 @@ test('loads only the committed empty registry from an isolated cwd', () => {
   }
 });
 
-test('fixed historical resolution is cwd-independent and fails closed against the empty registry', () => {
+test('fixed historical resolution is cwd-independent for the first governed version', () => {
   const isolated = mkdtempSync(join(tmpdir(), 'supportloop-history-'));
   const moduleUrl = new URL(
     '../scripts/diagnostic-knowledge-registry.mjs',
@@ -284,6 +319,11 @@ test('fixed historical resolution is cwd-independent and fails closed against th
   ).href;
   const environment = { ...process.env };
   delete environment.SERPAPI_KEY;
+  const selector = {
+    knowledgeId: 'knowledge_8c1e4f7a2d9b3056',
+    version: '1',
+  };
+  const direct = resolveRepositoryDiagnosticKnowledgeVersion(selector);
 
   try {
     const output = execFileSync(
@@ -291,7 +331,7 @@ test('fixed historical resolution is cwd-independent and fails closed against th
       [
         '--input-type=module',
         '-e',
-        `import { resolveRepositoryDiagnosticKnowledgeVersion as resolve } from ${JSON.stringify(moduleUrl)}; try { resolve({ knowledgeId: ${JSON.stringify(opaque('knowledge', '3'))}, version: '1' }); } catch (error) { process.stdout.write(error.message); }`,
+        `import { resolveRepositoryDiagnosticKnowledgeVersion as resolve } from ${JSON.stringify(moduleUrl)}; process.stdout.write(JSON.stringify(resolve(${JSON.stringify(selector)})));`,
       ],
       {
         cwd: isolated,
@@ -299,7 +339,12 @@ test('fixed historical resolution is cwd-independent and fails closed against th
         env: environment,
       }
     );
-    assert.match(output, /has no exact record/);
+    assert.deepEqual(JSON.parse(output), direct);
+    assert.equal(direct.approvedKnowledge.knowledgeId, selector.knowledgeId);
+    assert.equal(direct.approvedKnowledge.version, selector.version);
+    assert.equal(direct.lifecycle.state, KNOWLEDGE_LIFECYCLE_ACTIVE);
+    assert.equal(direct.lifecycle.terminalDecision, null);
+    assert.equal(direct.eligibleForNewExploration, true);
   } finally {
     rmSync(isolated, { recursive: true, force: true });
   }
