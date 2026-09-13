@@ -59,6 +59,7 @@ import {
 import {
   CAPTURE_TIME_CSE_CONFIRMED,
   CAPTURE_TIME_UNKNOWN,
+  canonicalSanitizedJsonSha256ForEvidence,
   compareCanonicalSanitizedJsonEquivalence,
   CONTENT_KIND_JSON,
   RESPONSE_BODY_EQUIVALENCE_BASIS_VERSION,
@@ -184,6 +185,18 @@ function evidenceProvenanceSummary(evidence, outcome = null) {
   };
 }
 
+function noExistingResponseEquivalence(externalEvidence) {
+  const suppliedCanonicalSha256 =
+    canonicalSanitizedJsonSha256ForEvidence(externalEvidence);
+  return {
+    basisVersion: RESPONSE_BODY_EQUIVALENCE_BASIS_VERSION,
+    contentKind: externalEvidence.representation.contentKind,
+    equivalent: false,
+    existingCanonicalSha256: null,
+    suppliedCanonicalSha256,
+  };
+}
+
 function rootRerunStep(rootState, stepId) {
   const matches = rootState.artifact.timeline.filter((step) => step.id === stepId);
   if (matches.length !== 1) {
@@ -252,6 +265,23 @@ async function ancestorContinuationState(rootState, currentArtifact, continuatio
   throw new Error('continuation requestRef does not identify an ancestor');
 }
 
+async function validateRequestAdmissionDependency(rootState, artifact) {
+  const action = artifact?.context?.requestedEvidenceAction;
+  if (
+    action?.mode !== ACQUISITION_MODE_EXTERNAL_RESPONSE_BODY ||
+    action?.requestRef?.artifactKind !== 'request_admission'
+  ) {
+    return null;
+  }
+  const { validateRequestAdmissionReference } = await import(
+    './request-admission.mjs'
+  );
+  return validateRequestAdmissionReference({
+    rootState,
+    requestRef: action.requestRef,
+  });
+}
+
 async function verifyCurrentContinuationLineage(rootState, currentArtifact) {
   if (!isPlainObject(currentArtifact?.continuation)) return;
   const persisted = await loadContinuation(
@@ -266,8 +296,51 @@ async function verifyCurrentContinuationLineage(rootState, currentArtifact) {
 export function normalizeTypedRequestRef(value, label = 'requestRef') {
   if (!isPlainObject(value)) throw new Error(`${label} must be a plain object`);
   const artifactKind = requireString(value.artifactKind, `${label}.artifactKind`);
+  if (artifactKind === 'request_admission') {
+    const expectedKeys = [
+      'artifactId',
+      'artifactKind',
+      'canonicalRequestSha256',
+      'finalizedArtifactSha256',
+      'requestSubjectId',
+      'stepId',
+    ].sort();
+    if (!isDeepStrictEqual(Object.keys(value).sort(), expectedKeys)) {
+      throw new Error(`${label} request_admission reference contains unsupported fields`);
+    }
+    if (value.stepId !== 'request_admission_resolution') {
+      throw new Error(`${label}.stepId must identify request_admission_resolution`);
+    }
+    for (const [field, fieldValue] of [
+      ['canonicalRequestSha256', value.canonicalRequestSha256],
+      ['finalizedArtifactSha256', value.finalizedArtifactSha256],
+    ]) {
+      if (typeof fieldValue !== 'string' || !/^[a-f0-9]{64}$/.test(fieldValue)) {
+        throw new Error(`${label}.${field} must be a lowercase SHA-256`);
+      }
+    }
+    return {
+      artifactKind,
+      artifactId: requireString(value.artifactId, `${label}.artifactId`),
+      stepId: value.stepId,
+      requestSubjectId: (() => {
+        const requestSubjectId = requireString(
+          value.requestSubjectId,
+          `${label}.requestSubjectId`
+        );
+        if (!/^request_[a-f0-9]{64}$/.test(requestSubjectId)) {
+          throw new Error(`${label}.requestSubjectId is not canonical`);
+        }
+        return requestSubjectId;
+      })(),
+      canonicalRequestSha256: value.canonicalRequestSha256,
+      finalizedArtifactSha256: value.finalizedArtifactSha256,
+    };
+  }
   if (artifactKind !== 'investigation' && artifactKind !== 'continuation') {
-    throw new Error(`${label}.artifactKind must be investigation or continuation`);
+    throw new Error(
+      `${label}.artifactKind must be investigation, continuation, or request_admission`
+    );
   }
   return {
     artifactKind,
@@ -280,6 +353,12 @@ export function normalizeTypedRequestRef(value, label = 'requestRef') {
 export async function resolveOwnedRequest(rootState, currentArtifact, rawRequestRef) {
   await verifyCurrentContinuationLineage(rootState, currentArtifact);
   const requestRef = normalizeTypedRequestRef(rawRequestRef);
+  if (requestRef.artifactKind === 'request_admission') {
+    const { resolveAdmittedRequestReference } = await import(
+      './request-admission.mjs'
+    );
+    return resolveAdmittedRequestReference({ rootState, requestRef });
+  }
   if (requestRef.artifactKind === 'investigation') {
     if (requestRef.artifactId !== rootState.artifact.investigation.id) {
       throw new Error('requestRef investigation identity does not match the root investigation');
@@ -450,6 +529,10 @@ export async function acquireContinuationEvidence({
   const action = context.requestedEvidenceAction;
   const completedAt = isoNow(now);
 
+  // Admission semantics are a pre-mutation trust gate. A corrupted admitted
+  // request must fail before body ingestion or failed-acquisition persistence.
+  await validateRequestAdmissionDependency(rootState, continuationState.artifact);
+
   try {
     if (action.mode === ACQUISITION_MODE_PLAYGROUND_FOLLOW_UP) {
       const outcome = await runSearchFromLink(action.playgroundUrl, {
@@ -566,10 +649,12 @@ export async function acquireContinuationEvidence({
         basis: CAPTURE_TIME_UNKNOWN,
       },
     });
-    const equivalence = compareCanonicalSanitizedJsonEquivalence({
-      existingValue: owned.body,
-      externalEvidence,
-    });
+    const equivalence = owned.responseIdentity === null
+      ? noExistingResponseEquivalence(externalEvidence)
+      : compareCanonicalSanitizedJsonEquivalence({
+          existingValue: owned.body,
+          externalEvidence,
+        });
     const subjectResponseRef = equivalence.equivalent
       ? clone(owned.responseIdentity)
       : buildDistinctExternalSubjectResponseRef(
@@ -747,6 +832,7 @@ export async function persistContinuationRelevance({
   await verifyContinuationLineage(rootState, continuationState);
   await validateFinalizedAncestorSemantics(rootState, continuationState);
   validateImmutableContinuationIntake(continuationState.artifact);
+  await validateRequestAdmissionDependency(rootState, continuationState.artifact);
   const phase = assertLegalContinuationPhase(continuationState.artifact);
   if (phase.phase !== CONTINUATION_PHASE_AWAITING_RELEVANCE) {
     throw new Error(`continuation relevance requires ${CONTINUATION_PHASE_AWAITING_RELEVANCE}; current phase is ${phase.phase}`);
@@ -1199,6 +1285,7 @@ export async function resumeContinuation({
   await verifyContinuationLineage(rootState, continuationState);
   await validateFinalizedAncestorSemantics(rootState, continuationState);
   validateImmutableContinuationIntake(continuationState.artifact);
+  await validateRequestAdmissionDependency(rootState, continuationState.artifact);
   let phase = assertLegalContinuationPhase(continuationState.artifact);
 
   if (phase.phase === CONTINUATION_PHASE_FINALIZED) {
@@ -1308,6 +1395,13 @@ async function validateAcquisitionReplay(rootState, continuationState, context) 
   const artifact = continuationState.artifact;
   const acquisition = artifact.timeline[1];
   const action = context.requestedEvidenceAction;
+
+  // Request admission is part of the immutable historical claim even when
+  // evidence acquisition failed. Validate the dependency before either the
+  // completed or failed acquisition branch can return so replay, predecessor
+  // validation, and ancestor validation all preserve the same request identity.
+  await validateRequestAdmissionDependency(rootState, artifact);
+
   if (acquisition.status === 'failed') {
     if (!isDeepStrictEqual(acquisition.inputs, { mode: action.mode })) {
       throw new Error('failed evidence acquisition is not bound to continuation_intake');
@@ -1483,10 +1577,12 @@ async function validateAcquisitionReplay(rootState, continuationState, context) 
   ) {
     throw new Error('external evidence source completeness changed from continuation_intake');
   }
-  const equivalence = compareCanonicalSanitizedJsonEquivalence({
-    existingValue: owned.body,
-    externalEvidence: acquisition.result.diagnosticEvidence,
-  });
+  const equivalence = owned.responseIdentity === null
+    ? noExistingResponseEquivalence(acquisition.result.diagnosticEvidence)
+    : compareCanonicalSanitizedJsonEquivalence({
+        existingValue: owned.body,
+        externalEvidence: acquisition.result.diagnosticEvidence,
+      });
   if (!isDeepStrictEqual(equivalence, acquisition.result.identityReuse.equivalenceBasis)) {
     throw new Error('persisted external-response equivalence basis does not replay');
   }

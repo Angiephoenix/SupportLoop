@@ -91,11 +91,19 @@ const PROVENANCE_KEYS = [
 ];
 const REQUEST_BINDING_KEYS = ['status', 'requestReference'];
 const LEGACY_REQUEST_REFERENCE_KEYS = ['timelineStepId', 'cacheKey'];
-const TYPED_REQUEST_REFERENCE_KEYS = [
+const TYPED_RERUN_REQUEST_REFERENCE_KEYS = [
   'artifactKind',
   'artifactId',
   'stepId',
   'cacheKey',
+];
+const TYPED_ADMITTED_REQUEST_REFERENCE_KEYS = [
+  'artifactKind',
+  'artifactId',
+  'stepId',
+  'requestSubjectId',
+  'canonicalRequestSha256',
+  'finalizedArtifactSha256',
 ];
 const ORIGIN_KEYS = ['component', 'servedFrom'];
 const REPRESENTATION_KEYS = [
@@ -548,14 +556,53 @@ function safeJsonErrorOffset(error) {
 function normalizeRequestReference(value, label) {
   assertPlainObject(value, label);
   if (hasOwn(value, 'artifactKind')) {
-    assertAllowedKeys(value, TYPED_REQUEST_REFERENCE_KEYS, label);
     const artifactKind = requireNonEmptyString(
       value.artifactKind,
       `${label}.artifactKind`
     );
+    if (artifactKind === 'request_admission') {
+      assertAllowedKeys(value, TYPED_ADMITTED_REQUEST_REFERENCE_KEYS, label);
+      if (value.stepId !== 'request_admission_resolution') {
+        throw new Error(
+          `${label}.stepId must identify request_admission_resolution`
+        );
+      }
+      const canonicalRequestSha256 = requireNonEmptyString(
+        value.canonicalRequestSha256,
+        `${label}.canonicalRequestSha256`
+      );
+      const finalizedArtifactSha256 = requireNonEmptyString(
+        value.finalizedArtifactSha256,
+        `${label}.finalizedArtifactSha256`
+      );
+      assertSha256(canonicalRequestSha256, `${label}.canonicalRequestSha256`);
+      assertSha256(finalizedArtifactSha256, `${label}.finalizedArtifactSha256`);
+      return {
+        artifactKind,
+        artifactId: requireNonEmptyString(
+          value.artifactId,
+          `${label}.artifactId`
+        ),
+        stepId: value.stepId,
+        requestSubjectId: (() => {
+          const requestSubjectId = requireNonEmptyString(
+            value.requestSubjectId,
+            `${label}.requestSubjectId`
+          );
+          if (!/^request_[a-f0-9]{64}$/.test(requestSubjectId)) {
+            throw new Error(`${label}.requestSubjectId is not canonical`);
+          }
+          return requestSubjectId;
+        })(),
+        canonicalRequestSha256,
+        finalizedArtifactSha256,
+      };
+    }
+
+    assertAllowedKeys(value, TYPED_RERUN_REQUEST_REFERENCE_KEYS, label);
     if (artifactKind !== 'investigation' && artifactKind !== 'continuation') {
       throw new Error(
-        `${label}.artifactKind must be investigation or continuation`
+        `${label}.artifactKind must be investigation, continuation, or request_admission`
       );
     }
     return {
@@ -984,6 +1031,21 @@ function canonicalSanitizedJsonFromText(text) {
 // the named canonical sanitized JSON representation used by the continuation
 // contract. The basis and both digests are persisted whenever identity reuse
 // is admitted.
+export function canonicalSanitizedJsonSha256ForEvidence(externalEvidence) {
+  assertValidResponseBodyEvidence(externalEvidence);
+  if (
+    externalEvidence.responseEvidenceRef.source !==
+      RESPONSE_BODY_SOURCE_EXTERNAL ||
+    externalEvidence.representation.contentKind !== CONTENT_KIND_JSON
+  ) {
+    return null;
+  }
+  const suppliedCanonical = canonicalSanitizedJsonFromText(
+    externalEvidence.representation.persistedBody
+  );
+  return sha256(suppliedCanonical);
+}
+
 export function compareCanonicalSanitizedJsonEquivalence({
   existingValue,
   externalEvidence,
@@ -1254,6 +1316,11 @@ export function findExistingRerunResponseBodyReference(
     return null;
   }
   if (externalEvidence.representation.contentKind !== CONTENT_KIND_JSON) {
+    return null;
+  }
+  if (binding.requestReference?.artifactKind === 'request_admission') {
+    // A request-admission artifact owns request identity only. It has no
+    // pre-existing rerun response that this Timeline-only helper could reuse.
     return null;
   }
 

@@ -830,12 +830,18 @@ The complete no-credit suite currently contains 221 tests. Slice 14 continuation
 
 ```text
 SupportLoop/
+├── docs/
+│   ├── slice-14-governed-investigation-continuation.md
+│   └── slice-15-governed-external-request-admission.md
 ├── knowledge/
 │   └── diagnostic-knowledge-registry.json
 ├── fixtures/
 │   └── ...                         # committed re-run fixture(s)
 ├── scripts/
 │   ├── audit-status-combinations.mjs
+│   ├── continuation-cli.mjs
+│   ├── continuation-lifecycle.mjs
+│   ├── continuation.mjs
 │   ├── diagnostic-knowledge-registry.mjs
 │   ├── fetch-issues.mjs
 │   ├── inspect-corpus.mjs
@@ -847,6 +853,8 @@ SupportLoop/
 │   ├── playground-evidence-relevance-submission.mjs
 │   ├── playground-evidence-relevance-persistence.mjs
 │   ├── rerun.mjs
+│   ├── request-admission-cli.mjs
+│   ├── request-admission.mjs
 │   ├── response-body-evidence.mjs
 │   ├── root-cause-explorer-cli.mjs
 │   ├── root-cause-explorer-consumption.mjs
@@ -858,8 +866,10 @@ SupportLoop/
 ├── tests/
 │   ├── support/
 │   │   └── verdict-fixtures.mjs    # synthetic persisted artifact builders
+│   ├── continuation-lifecycle.test.mjs
 │   ├── diagnostic-knowledge-registry.test.mjs
 │   ├── playground-evidence-relevance-consumption.test.mjs
+│   ├── request-admission.test.mjs
 │   ├── response-body-evidence.test.mjs
 │   ├── root-cause-explorer-consumption.test.mjs
 │   ├── root-cause-explorer-lifecycle.test.mjs
@@ -910,9 +920,9 @@ These are known boundaries of the current build, not hidden assumptions:
 - **Playground selection:** the issue re-run uses the first Playground link deterministically and reports when more than one exists.
 - **CSE judgment authoring:** the current capture boundary is an explicit CSE-authored JSON file. SupportLoop validates and persists it but does not yet provide an interactive editor or another decided authoring surface.
 - **Semantic evidence limits:** current re-run summaries may not expose enough response content to answer every behavioural question. A CSE can persist `deferred` without forcing a classification.
-- **Guided Intake Response Body remains locked:** Guided Intake still cannot collect or persist an external body. Slice 14 continuation Mode B can ingest one external body only inside a child continuation, only with exact binding to an already-owned request, and only through the existing safe-ingestion contract. Search Inspect/archive request identity creation remains unsupported.
+- **Guided Intake Response Body remains locked:** Guided Intake still cannot collect or persist an external body. Slice 14 continuation Mode B can ingest one external body only inside a child continuation and only through the existing safe-ingestion contract. Slice 15 can establish a SupportLoop-owned request identity from one CSE-confirmed exact SerpApi search URL, after credential sanitization and deterministic request admission. Production Search Inspect/archive retrieval remains unsupported.
 - **First diagnostic record is deliberately narrow:** the only active record recognizes one exact documented SerpApi spelling-fix result-state value. Other result-state values, missing values, other response fields, and other products are not covered.
-- **Continuation external evidence is deliberately narrow:** the canonical v3 lifecycle still consumes only already-owned re-run bodies. Slice 14 can persist a sanitized external body in a child continuation only after exact request binding succeeds. Unbound or merely claimed archive evidence still fails closed.
+- **Continuation external evidence is deliberately narrow:** the canonical v3 lifecycle still consumes only already-owned re-run bodies. Slice 14 can persist a sanitized external body in a child continuation only after exact request binding succeeds. Slice 15 adds one new exact request owner type, a semantically valid finalized request-admission artifact. Unbound, reconstructed, or merely claimed archive evidence still fails closed.
 - **Root-cause confirmation:** Root Cause Explorer remains diagnostic exploration. No contract exists yet for a persisted CSE-confirmed root-cause judgment.
 - **Guidance, not drafted reply:** relevance-aware and RCE-aware consumption constrains Next Best Action and Customer Communication Strategy, but SupportLoop still does not draft or send a customer reply.
 - **`type: improvement` re-runs:** settled. Issue type does not gate Live Re-run eligibility. Improvement issues receive no special exclusion and no special execution path.
@@ -938,7 +948,7 @@ Deferred beyond the first release:
 - Learning Center
 - Playground Builder
 
-Persisted Playground relevance judgments retain classification-aware, scope-preserving consumers in Next Best Action and Customer Communication Strategy. Under Timeline contract version 3, Root Cause Explorer runs and renders before those consumers, and its bounded persisted branches and checks become explicit operational effects without becoming root-cause conclusions. Version 1 and version 2 meanings remain immutable. The first reviewed diagnostic record proves this flow for one exact SerpApi spelling-fix result-state response while the nearby documented exact-spelling state remains branch-free and action-free. Slice 14 does not change Guided Intake. Its separate child-continuation contract adds only bounded follow-up acquisition and strongly bound external Response Body continuation; broader external/archive collection still requires a separate design and repository review.
+Persisted Playground relevance judgments retain classification-aware, scope-preserving consumers in Next Best Action and Customer Communication Strategy. Under Timeline contract version 3, Root Cause Explorer runs and renders before those consumers, and its bounded persisted branches and checks become explicit operational effects without becoming root-cause conclusions. Version 1 and version 2 meanings remain immutable. The first reviewed diagnostic record proves this flow for one exact SerpApi spelling-fix result-state response while the nearby documented exact-spelling state remains branch-free and action-free. Slice 14 does not change Guided Intake. Its separate child-continuation contract adds only bounded follow-up acquisition and strongly bound external Response Body continuation. Slice 15 adds request identity admission for exact external SerpApi search URLs without adding generic external execution or archive networking.
 
 ---
 
@@ -963,3 +973,25 @@ node scripts/continuation-cli.mjs replay --investigation <finalized-v3.json> --c
 ```
 
 The governing invariant is unchanged: **SupportLoop can continue investigating without pretending the old investigation was never finished.**
+
+
+## Slice 15 - Governed External Request Admission
+
+SupportLoop now implements the first governed external request-admission primitive. Request admission is a prerequisite identity object, not a continuation action. A CSE may submit one exact SerpApi `https://serpapi.com/search.json` GET URL, and SupportLoop removes approved API-key carriers before any request-admission artifact or temporary file is persisted. The raw credential-bearing input is intentionally discarded.
+
+The normative contract is documented in [`docs/slice-15-governed-external-request-admission.md`](docs/slice-15-governed-external-request-admission.md). `serpapi_search_request_v1` has explicit byte-deterministic query parsing, canonical percent encoding, duplicate handling, query-presence semantics, domain-separated SHA-256 formulas, and a credential-neutral request subject identity. Request roles remain separate CSE-confirmed bindings and never arise from similarity or continuation `targetScopes`.
+
+A finalized admitted request must pass full deterministic Request Admission replay before any continuation or Mode B consumer may use it. That replay revalidates the canonical finalized-v3 root, root hash, immutable intake, credential-free persisted representation, legal redaction attestation, canonical request, request subject identity, role bindings, CSE provenance, and terminal admitted outcome. A continuation references the exact finalized admission artifact digest, so an admission corrupted before first consumption cannot be canonized by hashing its already-corrupted bytes.
+
+The initial production source is `cse_supplied_exact_url`. Contract v1 defines a generic trusted archive assertion shape, but production `system_established_archive` admission remains disabled until a fixed trusted SupportLoop adapter registry entry and race-safe source-assertion claim are implemented. No Search Inspect networking, curl parsing, SDK reconstruction, generic HTTP execution, or admitted-request live execution is included.
+
+CLI entry point:
+
+```bash
+node scripts/request-admission-cli.mjs create --investigation <finalized-v3.json> --spec <request-admission-spec.json>
+node scripts/request-admission-cli.mjs resolve --investigation <finalized-v3.json> --admission <request-admission.json>
+node scripts/request-admission-cli.mjs replay --investigation <finalized-v3.json> --admission <request-admission.json>
+node scripts/request-admission-cli.mjs ref --investigation <finalized-v3.json> --admission <request-admission.json>
+```
+
+A Slice 14 Mode B continuation may use the emitted `request_admission` request reference as a strong-binding target. That request-admission dependency remains replay-required even if Mode B acquisition later fails and the continuation finalizes as `failed_acquisition`; failed evidence collection does not erase the historical request identity that was attempted. Admission itself performs no network request and acquires no response.

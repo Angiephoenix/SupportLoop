@@ -136,8 +136,51 @@ function canonicalTimestampOrNull(value, label) {
 function normalizeTypedRequestRefForSpec(value, label) {
   if (!isPlainObject(value)) throw new Error(`${label} must be a plain object`);
   const artifactKind = requireString(value.artifactKind, `${label}.artifactKind`);
+  if (artifactKind === 'request_admission') {
+    const expectedKeys = [
+      'artifactId',
+      'artifactKind',
+      'canonicalRequestSha256',
+      'finalizedArtifactSha256',
+      'requestSubjectId',
+      'stepId',
+    ].sort();
+    if (!isDeepStrictEqual(Object.keys(value).sort(), expectedKeys)) {
+      throw new Error(`${label} request_admission reference contains unsupported fields`);
+    }
+    if (value.stepId !== 'request_admission_resolution') {
+      throw new Error(`${label}.stepId must identify request_admission_resolution`);
+    }
+    requireSha256(
+      value.canonicalRequestSha256,
+      `${label}.canonicalRequestSha256`
+    );
+    requireSha256(
+      value.finalizedArtifactSha256,
+      `${label}.finalizedArtifactSha256`
+    );
+    return {
+      artifactKind,
+      artifactId: requireString(value.artifactId, `${label}.artifactId`),
+      stepId: value.stepId,
+      requestSubjectId: (() => {
+        const requestSubjectId = requireString(
+          value.requestSubjectId,
+          `${label}.requestSubjectId`
+        );
+        if (!/^request_[a-f0-9]{64}$/.test(requestSubjectId)) {
+          throw new Error(`${label}.requestSubjectId is not canonical`);
+        }
+        return requestSubjectId;
+      })(),
+      canonicalRequestSha256: value.canonicalRequestSha256,
+      finalizedArtifactSha256: value.finalizedArtifactSha256,
+    };
+  }
   if (artifactKind !== 'investigation' && artifactKind !== 'continuation') {
-    throw new Error(`${label}.artifactKind must be investigation or continuation`);
+    throw new Error(
+      `${label}.artifactKind must be investigation, continuation, or request_admission`
+    );
   }
   return {
     artifactKind,
@@ -191,10 +234,15 @@ export function validateContinuationAuthoringSpecShape({
     );
     parsePlaygroundUrl(playgroundUrl);
     if (requestedEvidenceAction.derivedFromRequestRef !== undefined) {
-      normalizeTypedRequestRefForSpec(
+      const derivedRef = normalizeTypedRequestRefForSpec(
         requestedEvidenceAction.derivedFromRequestRef,
         'requestedEvidenceAction.derivedFromRequestRef'
       );
+      if (derivedRef.artifactKind === 'request_admission') {
+        throw new Error(
+          'cross-observation follow-up must derive from a response-owning request, not a request-admission identity without an observation'
+        );
+      }
     }
   } else {
     requireString(
@@ -837,6 +885,19 @@ export async function createContinuation({
       finalizedArtifactSha256: sha256Text(predecessorState.raw),
     };
     ordinal = predecessorState.artifact.continuation.ordinal + 1;
+  }
+
+  if (
+    requestedEvidenceAction.mode === 'external_response_body' &&
+    requestedEvidenceAction.requestRef?.artifactKind === 'request_admission'
+  ) {
+    const { validateRequestAdmissionReference } = await import(
+      './request-admission.mjs'
+    );
+    await validateRequestAdmissionReference({
+      rootState,
+      requestRef: requestedEvidenceAction.requestRef,
+    });
   }
 
   await validateOriginatingRceProvenance({
