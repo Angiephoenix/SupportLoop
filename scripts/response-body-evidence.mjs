@@ -37,6 +37,11 @@ export const RESPONSE_BODY_SANITIZATION_POLICY_VERSION =
 
 export const RESPONSE_BODY_SOURCE_RERUN_TIMELINE = 'rerun_timeline';
 export const RESPONSE_BODY_SOURCE_EXTERNAL = 'external_supplied';
+export const RESPONSE_BODY_SOURCE_CONTINUATION_RERUN =
+  'continuation_rerun';
+
+export const RESPONSE_BODY_EQUIVALENCE_BASIS_VERSION =
+  'canonical_sanitized_json_v1';
 
 export const CONTENT_KIND_JSON = 'json';
 export const CONTENT_KIND_NON_JSON = 'non_json';
@@ -62,6 +67,12 @@ export const LOCATOR_WHOLE_BODY = 'whole_body';
 
 const EXTERNAL_REF_KEYS = ['source', 'rawSha256', 'receivedAt'];
 const RERUN_REF_KEYS = ['source', 'responseOwnerStepId', 'cacheKey'];
+const CONTINUATION_RERUN_REF_KEYS = [
+  'source',
+  'continuationId',
+  'responseOwnerStepId',
+  'cacheKey',
+];
 const TOP_LEVEL_KEYS = [
   'schemaVersion',
   'kind',
@@ -79,7 +90,13 @@ const PROVENANCE_KEYS = [
   'origin',
 ];
 const REQUEST_BINDING_KEYS = ['status', 'requestReference'];
-const REQUEST_REFERENCE_KEYS = ['timelineStepId', 'cacheKey'];
+const LEGACY_REQUEST_REFERENCE_KEYS = ['timelineStepId', 'cacheKey'];
+const TYPED_REQUEST_REFERENCE_KEYS = [
+  'artifactKind',
+  'artifactId',
+  'stepId',
+  'cacheKey',
+];
 const ORIGIN_KEYS = ['component', 'servedFrom'];
 const REPRESENTATION_KEYS = [
   'storage',
@@ -530,8 +547,29 @@ function safeJsonErrorOffset(error) {
 
 function normalizeRequestReference(value, label) {
   assertPlainObject(value, label);
-  assertAllowedKeys(value, REQUEST_REFERENCE_KEYS, label);
+  if (hasOwn(value, 'artifactKind')) {
+    assertAllowedKeys(value, TYPED_REQUEST_REFERENCE_KEYS, label);
+    const artifactKind = requireNonEmptyString(
+      value.artifactKind,
+      `${label}.artifactKind`
+    );
+    if (artifactKind !== 'investigation' && artifactKind !== 'continuation') {
+      throw new Error(
+        `${label}.artifactKind must be investigation or continuation`
+      );
+    }
+    return {
+      artifactKind,
+      artifactId: requireNonEmptyString(
+        value.artifactId,
+        `${label}.artifactId`
+      ),
+      stepId: requireNonEmptyString(value.stepId, `${label}.stepId`),
+      cacheKey: requireNonEmptyString(value.cacheKey, `${label}.cacheKey`),
+    };
+  }
 
+  assertAllowedKeys(value, LEGACY_REQUEST_REFERENCE_KEYS, label);
   const timelineStepId = requireNonEmptyString(
     value.timelineStepId,
     `${label}.timelineStepId`
@@ -541,7 +579,6 @@ function normalizeRequestReference(value, label) {
       `${label}.timelineStepId must identify a persisted re-run request step`
     );
   }
-
   return {
     timelineStepId,
     cacheKey: requireNonEmptyString(value.cacheKey, `${label}.cacheKey`),
@@ -854,6 +891,144 @@ export function ingestExternalResponseBody({
   return evidence;
 }
 
+// Continuation re-runs are already parsed JSON values produced by the existing
+// re-run machinery. The continuation artifact persists only the sanitized JSON
+// representation; transport bytes are not retained or inferred.
+export function ingestContinuationRerunResponseBody({
+  body,
+  continuationId,
+  cacheKey,
+  receivedAt,
+  servedFrom = null,
+}) {
+  const normalizedReceivedAt = canonicalTimestamp(receivedAt, 'receivedAt');
+  const representation = buildExternalRepresentation(
+    JSON.stringify(body),
+    'application/json'
+  );
+
+  const evidence = {
+    schemaVersion: RESPONSE_BODY_EVIDENCE_SCHEMA_VERSION,
+    kind: RESPONSE_BODY_EVIDENCE_KIND,
+    responseEvidenceRef: {
+      source: RESPONSE_BODY_SOURCE_CONTINUATION_RERUN,
+      continuationId: requireNonEmptyString(
+        continuationId,
+        'continuationId'
+      ),
+      responseOwnerStepId: 'evidence_acquisition',
+      cacheKey: requireNonEmptyString(cacheKey, 'cacheKey'),
+    },
+    provenance: {
+      receivedAt: normalizedReceivedAt,
+      providedAt: null,
+      capturedAt: null,
+      captureTimeBasis: CAPTURE_TIME_UNKNOWN,
+      requestBinding: {
+        status: REQUEST_BINDING_SYSTEM_ESTABLISHED,
+        requestReference: {
+          artifactKind: 'continuation',
+          artifactId: continuationId,
+          stepId: 'evidence_acquisition',
+          cacheKey,
+        },
+      },
+      origin: {
+        component: 'scripts/rerun.mjs',
+        servedFrom,
+      },
+    },
+    representation: {
+      ...representation,
+      raw: {
+        available: false,
+        sha256: null,
+        bytes: null,
+      },
+      parsing: {
+        status: 'already_parsed_json',
+        errorCode: null,
+        errorOffset: null,
+      },
+      truncation: {
+        ingestionTruncated: false,
+        sourceCompleteness: {
+          status: SOURCE_COMPLETENESS_UNKNOWN,
+          basis: CAPTURE_TIME_UNKNOWN,
+        },
+      },
+    },
+    security: securityBoundary(),
+  };
+
+  assertValidResponseBodyEvidence(evidence);
+  return evidence;
+}
+
+function stableJsonValue(value) {
+  if (Array.isArray(value)) return value.map((item) => stableJsonValue(item));
+  if (!isPlainObject(value)) return value;
+  const normalized = {};
+  for (const key of Object.keys(value).sort()) {
+    normalized[key] = stableJsonValue(value[key]);
+  }
+  return normalized;
+}
+
+function canonicalSanitizedJsonFromText(text) {
+  const value = JSON.parse(text);
+  return JSON.stringify(stableJsonValue(value));
+}
+
+// This is deliberately not raw-byte equality. It proves equality only under
+// the named canonical sanitized JSON representation used by the continuation
+// contract. The basis and both digests are persisted whenever identity reuse
+// is admitted.
+export function compareCanonicalSanitizedJsonEquivalence({
+  existingValue,
+  externalEvidence,
+}) {
+  assertValidResponseBodyEvidence(externalEvidence);
+  if (
+    externalEvidence.responseEvidenceRef.source !==
+      RESPONSE_BODY_SOURCE_EXTERNAL ||
+    externalEvidence.representation.contentKind !== CONTENT_KIND_JSON
+  ) {
+    return {
+      basisVersion: RESPONSE_BODY_EQUIVALENCE_BASIS_VERSION,
+      contentKind: externalEvidence.representation.contentKind,
+      equivalent: false,
+      existingCanonicalSha256: null,
+      suppliedCanonicalSha256: null,
+    };
+  }
+
+  const existingSanitized = buildExternalRepresentation(
+    JSON.stringify(existingValue),
+    'application/json'
+  );
+  if (existingSanitized.contentKind !== CONTENT_KIND_JSON) {
+    throw new Error('existing response could not be canonicalized as JSON');
+  }
+
+  const existingCanonical = canonicalSanitizedJsonFromText(
+    existingSanitized.persistedBody
+  );
+  const suppliedCanonical = canonicalSanitizedJsonFromText(
+    externalEvidence.representation.persistedBody
+  );
+  const existingCanonicalSha256 = sha256(existingCanonical);
+  const suppliedCanonicalSha256 = sha256(suppliedCanonical);
+
+  return {
+    basisVersion: RESPONSE_BODY_EQUIVALENCE_BASIS_VERSION,
+    contentKind: CONTENT_KIND_JSON,
+    equivalent: existingCanonicalSha256 === suppliedCanonicalSha256,
+    existingCanonicalSha256,
+    suppliedCanonicalSha256,
+  };
+}
+
 function responseOwner(timeline, responseEvidenceRef) {
   if (!Array.isArray(timeline)) {
     throw new Error('timeline must be an array');
@@ -1089,12 +1264,11 @@ export function findExistingRerunResponseBodyReference(
   if (!ownerReference) return null;
 
   const existing = responseOwner(timeline, ownerReference);
-  const supplied = JSON.parse(
-    externalEvidence.representation.persistedBody
-  );
-  return isDeepStrictEqual(supplied, existing.body)
-    ? ownerReference
-    : null;
+  const equivalence = compareCanonicalSanitizedJsonEquivalence({
+    existingValue: existing.body,
+    externalEvidence,
+  });
+  return equivalence.equivalent ? ownerReference : null;
 }
 
 function assertResponseReference(value) {
@@ -1120,6 +1294,25 @@ function assertResponseReference(value) {
     if (!RERUN_STEP_IDS.has(value.responseOwnerStepId)) {
       throw new Error(
         'responseEvidenceRef.responseOwnerStepId must identify a re-run Timeline step'
+      );
+    }
+    requireNonEmptyString(value.cacheKey, 'responseEvidenceRef.cacheKey');
+    return source;
+  }
+
+  if (source === RESPONSE_BODY_SOURCE_CONTINUATION_RERUN) {
+    assertAllowedKeys(
+      value,
+      CONTINUATION_RERUN_REF_KEYS,
+      'responseEvidenceRef'
+    );
+    requireNonEmptyString(
+      value.continuationId,
+      'responseEvidenceRef.continuationId'
+    );
+    if (value.responseOwnerStepId !== 'evidence_acquisition') {
+      throw new Error(
+        'continuation rerun response owner must be evidence_acquisition'
       );
     }
     requireNonEmptyString(value.cacheKey, 'responseEvidenceRef.cacheKey');
@@ -1202,6 +1395,24 @@ function assertProvenance(value, source, responseEvidenceRef) {
       );
     }
   }
+  if (source === RESPONSE_BODY_SOURCE_CONTINUATION_RERUN) {
+    if (requestBinding.status !== REQUEST_BINDING_SYSTEM_ESTABLISHED) {
+      throw new Error(
+        'continuation rerun response request binding must be system-established'
+      );
+    }
+    const reference = requestBinding.requestReference;
+    if (
+      reference.artifactKind !== 'continuation' ||
+      reference.artifactId !== responseEvidenceRef.continuationId ||
+      reference.stepId !== responseEvidenceRef.responseOwnerStepId ||
+      reference.cacheKey !== responseEvidenceRef.cacheKey
+    ) {
+      throw new Error(
+        'continuation rerun request binding must match its response owner and cache key'
+      );
+    }
+  }
 }
 
 function assertRedactionManifest(value) {
@@ -1249,7 +1460,8 @@ function assertRepresentation(value, source) {
   assertAllowedKeys(value, REPRESENTATION_KEYS, 'representation');
 
   const expectedStorage =
-    source === RESPONSE_BODY_SOURCE_EXTERNAL
+    source === RESPONSE_BODY_SOURCE_EXTERNAL ||
+    source === RESPONSE_BODY_SOURCE_CONTINUATION_RERUN
       ? 'inline_sanitized'
       : 'timeline_reference';
   if (value.storage !== expectedStorage) {
@@ -1261,7 +1473,10 @@ function assertRepresentation(value, source) {
   if (!CONTENT_KINDS.has(value.contentKind)) {
     throw new Error('representation.contentKind is not recognized');
   }
-  if (source === RESPONSE_BODY_SOURCE_EXTERNAL) {
+  if (
+    source === RESPONSE_BODY_SOURCE_EXTERNAL ||
+    source === RESPONSE_BODY_SOURCE_CONTINUATION_RERUN
+  ) {
     if (typeof value.persistedBody !== 'string') {
       throw new Error(
         'external response evidence must contain a sanitized persistedBody string'
@@ -1305,7 +1520,8 @@ function assertRepresentation(value, source) {
     );
   }
   if (
-    source === RESPONSE_BODY_SOURCE_EXTERNAL &&
+    (source === RESPONSE_BODY_SOURCE_EXTERNAL ||
+      source === RESPONSE_BODY_SOURCE_CONTINUATION_RERUN) &&
     (sha256(value.persistedBody) !== value.persisted.sha256 ||
       Buffer.byteLength(value.persistedBody, 'utf8') !== value.persisted.bytes)
   ) {
@@ -1462,7 +1678,9 @@ export function assertValidResponseBodyEvidence(value) {
 export function resolveResponseBodyValue(evidence, { timeline = null } = {}) {
   assertValidResponseBodyEvidence(evidence);
   if (
-    evidence.responseEvidenceRef.source === RESPONSE_BODY_SOURCE_EXTERNAL
+    evidence.responseEvidenceRef.source === RESPONSE_BODY_SOURCE_EXTERNAL ||
+    evidence.responseEvidenceRef.source ===
+      RESPONSE_BODY_SOURCE_CONTINUATION_RERUN
   ) {
     return evidence.representation.persistedBody;
   }

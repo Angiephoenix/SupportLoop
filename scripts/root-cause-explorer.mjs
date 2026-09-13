@@ -724,7 +724,7 @@ function pointerTouchesPrefix(pointer, prefix) {
 function responseText(evidence, timeline) {
   const value = resolveResponseBodyValue(evidence, { timeline });
   if (evidence.representation.contentKind === CONTENT_KIND_JSON) {
-    if (evidence.responseEvidenceRef.source === RESPONSE_BODY_SOURCE_EXTERNAL) {
+    if (evidence.representation.storage === 'inline_sanitized') {
       return value;
     }
     const serialized = JSON.stringify(value);
