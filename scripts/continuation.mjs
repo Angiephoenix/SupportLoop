@@ -19,8 +19,9 @@ import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 
 import {
-  loadInvestigation,
   OPERATIONAL_ROOT_CAUSE_EXPLORER_TIMELINE_CONTRACT_VERSION,
+  parseInvestigationText,
+  resolveInvestigationPath,
   sanitizeForPersistence,
 } from './investigation.mjs';
 import {
@@ -394,10 +395,43 @@ export function assertFinalizedV3RootSemanticReplay(artifact) {
   return phase;
 }
 
+// The finalized root is read once as bytes. Strict UTF-8 decoding (keeping any
+// BOM in the text) makes the parsed text a one-to-one view of those bytes, so
+// the semantic replay below and the SHA-256 recorded as
+// finalizedArtifactSha256 always describe the same root. The hash formula is
+// unchanged: SHA-256 over the exact file bytes.
 export async function loadFinalizedV3Investigation(filePath) {
-  const rootState = await loadInvestigation(filePath);
-  assertFinalizedV3RootSemanticReplay(rootState.artifact);
-  return rootState;
+  const resolved = resolveInvestigationPath(filePath);
+  if (!resolved) throw new Error('investigation file path is required');
+  const bytes = await readFile(resolved);
+  let raw;
+  try {
+    raw = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
+  } catch {
+    throw new Error('finalized v3 root investigation is not valid UTF-8');
+  }
+  const artifact = parseInvestigationText(raw);
+  assertFinalizedV3RootSemanticReplay(artifact);
+  return {
+    artifact,
+    filePath: resolved,
+    finalizedArtifactSha256: sha256Text(bytes),
+  };
+}
+
+// Returns the hash of the bytes that were semantically validated, but only
+// after confirming the root on disk still has exactly those bytes. A root that
+// changed after validation fails closed instead of being trusted from memory
+// or hashed without validation.
+export async function assertRootSnapshotCurrent(rootState) {
+  const validatedSha256 = rootState?.finalizedArtifactSha256;
+  if (typeof validatedSha256 !== 'string' || !/^[0-9a-f]{64}$/.test(validatedSha256)) {
+    throw new Error('root investigation state carries no validated byte identity');
+  }
+  if ((await fileSha256(rootState.filePath)) !== validatedSha256) {
+    throw new Error('root investigation changed on disk after it was validated');
+  }
+  return validatedSha256;
 }
 
 export async function saveContinuation(filePath, artifact, { now = new Date() } = {}) {
@@ -639,7 +673,7 @@ async function acquireSuccessorSlot(rootState, predecessorContinuationId, succes
 }
 
 export async function verifyContinuationLineage(rootState, continuationState) {
-  const rootHash = await fileSha256(rootState.filePath);
+  const rootHash = await assertRootSnapshotCurrent(rootState);
   const rootInvestigationId = rootState.artifact.investigation.id;
   const visited = new Set();
   let state = continuationState;
@@ -850,7 +884,7 @@ export async function createContinuation({
   now = new Date(),
 }) {
   const rootState = await loadFinalizedV3Investigation(investigationPath);
-  const rootHash = await fileSha256(rootState.filePath);
+  const rootHash = await assertRootSnapshotCurrent(rootState);
 
   validateContinuationAuthoringSpecShape({
     trigger,
@@ -907,6 +941,9 @@ export async function createContinuation({
     originatingRce,
   });
 
+  // The successor slot is permanent, so the root is rechecked immediately
+  // before it is reserved rather than only when this call began.
+  await assertRootSnapshotCurrent(rootState);
   const id = randomUUID();
   const slotPath = await acquireSuccessorSlot(
     rootState,

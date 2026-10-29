@@ -9,7 +9,7 @@ import path from 'node:path';
 
 import {
   assertFinalizedV3RootSemanticReplay,
-  fileSha256,
+  assertRootSnapshotCurrent,
   loadFinalizedV3Investigation,
   sha256Text,
 } from './continuation.mjs';
@@ -392,7 +392,7 @@ function validateContext(context) {
 }
 async function verifyRoot(rootState, artifact) {
   assertFinalizedV3RootSemanticReplay(rootState.artifact);
-  const rootHash = await fileSha256(rootState.filePath);
+  const rootHash = await assertRootSnapshotCurrent(rootState);
   const lineage = artifact.lineage.rootInvestigation;
   if (lineage.investigationId !== rootState.artifact.investigation.id || lineage.timelineContractVersion !== 3) throw new Error('request admission root lineage does not match finalized v3 root');
   if (lineage.finalizedArtifactSha256 !== rootHash) throw new Error('root investigation changed after request admission creation');
@@ -408,7 +408,7 @@ export async function createRequestAdmission({ investigationPath, sourceKind = R
   const cse = normalizeCseSourceProvenance(sourceProvenance);
   const roles = normalizeRoleBindings(roleBindings);
   const rootState = await loadFinalizedV3Investigation(investigationPath);
-  const rootHash = await fileSha256(rootState.filePath);
+  const rootHash = await assertRootSnapshotCurrent(rootState);
   const id = randomUUID(), timestamp = isoNow(now);
   const context = { sourceKind, representation: prepared.sanitizedRepresentation, credentialSanitization: prepared.credentialSanitization, sourceProvenance: cse, roleBindings: roles };
   const artifact = {

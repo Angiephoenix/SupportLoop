@@ -259,6 +259,12 @@ export async function loadInvestigation(filePath) {
   if (!resolved) throw new Error('investigation file path is required');
 
   const raw = await readFile(resolved, 'utf8');
+  return { artifact: parseInvestigationText(raw), filePath: resolved };
+}
+
+// Parses and envelope-checks investigation JSON text. Shared by
+// loadInvestigation and by loaders that must read the file bytes themselves.
+export function parseInvestigationText(raw) {
   const artifact = JSON.parse(raw);
 
   if (artifact?.schemaVersion !== SCHEMA_VERSION) {
@@ -288,7 +294,7 @@ export async function loadInvestigation(filePath) {
     throw new Error('investigation artifact is missing timeline');
   }
 
-  return { artifact, filePath: resolved };
+  return artifact;
 }
 
 export async function buildFileProvenance(
