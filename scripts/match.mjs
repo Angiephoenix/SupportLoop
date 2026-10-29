@@ -148,13 +148,33 @@ export function extractTitlePrefix(title) {
   return match ? match[1] : null;
 }
 
-export async function loadKnownEngines() {
+// The engine catalog is required evidence for engine-aware matching. A missing,
+// unreadable, or unusable catalog is a system failure, never an empty catalog:
+// returning [] here once let matching run with engine detection and the engine
+// multiplier silently switched off. The message names the fixed relative path
+// and the error code only, and the catalog is never rebuilt or replaced here.
+export const ENGINE_CATALOG_DISPLAY_PATH = 'data/prefixes.txt';
+
+export class EngineCatalogUnavailableError extends Error {
+  constructor(reason) {
+    super(
+      `engine catalog unavailable: ${ENGINE_CATALOG_DISPLAY_PATH} ${reason}. ` +
+        'Engine-aware matching cannot run without it, so nothing was matched or recorded. ' +
+        'Regenerate it from the local corpus with: node scripts/inspect-corpus.mjs ' +
+        '(run node scripts/fetch-issues.mjs first if data/issues.json is missing)'
+    );
+    this.name = 'EngineCatalogUnavailableError';
+  }
+}
+
+export async function loadKnownEngines(catalogPath = PREFIXES_PATH) {
   let raw;
   try {
-    raw = await readFile(PREFIXES_PATH, 'utf8');
+    raw = await readFile(catalogPath, 'utf8');
   } catch (err) {
-    console.error(`Could not read ${PREFIXES_PATH}: ${err.message}`);
-    return [];
+    throw new EngineCatalogUnavailableError(
+      `could not be read (${typeof err?.code === 'string' ? err.code : 'read error'})`
+    );
   }
 
   const seen = new Map(); // normalized -> tokens
@@ -169,6 +189,13 @@ export async function loadKnownEngines() {
     if (!seen.has(normalized)) {
       seen.set(normalized, tokenizeRaw(normalized));
     }
+  }
+
+  // Individual blank, malformed, or non-engine lines are still skipped, but a
+  // catalog with no usable engine entry at all cannot support engine-aware
+  // matching and is refused.
+  if (seen.size === 0) {
+    throw new EngineCatalogUnavailableError('contains no usable engine prefix entries');
   }
 
   // Longest token sequence first, then longest string, so the greediest

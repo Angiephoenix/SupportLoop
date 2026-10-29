@@ -810,7 +810,9 @@ test('fresh Guided Intake reaches canonical no-match finalization against an iso
   const budgetPath = path.join(dataDirectory, 'budget.json');
   await mkdir(dataDirectory, { recursive: true });
   await writeJson(path.join(dataDirectory, 'issues.json'), []);
-  await writeFile(path.join(dataDirectory, 'prefixes.txt'), '', 'utf8');
+  // A usable engine catalog is required evidence. The corpus stays empty so
+  // the no-match path is still what this test exercises.
+  await writeFile(path.join(dataDirectory, 'prefixes.txt'), '1\tGoogle Shopping API\n', 'utf8');
   await writeJson(
     investigationPath,
     makeArtifact([guidedIntakeStep()])
