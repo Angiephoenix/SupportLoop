@@ -644,10 +644,13 @@ CLI entry point:
 
 ```bash
 node scripts/request-admission-cli.mjs create --investigation <finalized-v3.json> --spec <request-admission-spec.json>
+<command that prints the exact URL> | node scripts/request-admission-cli.mjs create --investigation <finalized-v3.json> --spec <request-admission-spec.json> --exact-url-stdin
 node scripts/request-admission-cli.mjs resolve --investigation <finalized-v3.json> --admission <request-admission.json>
 node scripts/request-admission-cli.mjs replay --investigation <finalized-v3.json> --admission <request-admission.json>
 node scripts/request-admission-cli.mjs ref --investigation <finalized-v3.json> --admission <request-admission.json>
 ```
+
+The exact URL may carry an API key, so `create` never reads it from a command-line argument, an environment variable, or the spec file. The spec holds the non-URL fields such as `sourceKind`, `sourceProvenance`, and `roleBindings`, and a spec containing `exactUrl` is rejected. Without `--exact-url-stdin`, `create` asks for the URL at a terminal prompt with echo turned off and restores the terminal afterward; it refuses to run the prompt when stdin is not a terminal. With `--exact-url-stdin`, it reads exactly one line of at most 16384 bytes from piped stdin and refuses a terminal. Either way the URL goes straight to the credential sanitization above and is never printed. SupportLoop does not control where the URL came from: a clipboard manager, shell history, or the command producing piped input may still retain it.
 
 A Slice 14 Mode B continuation may use the emitted `request_admission` request reference as a strong-binding target. That request-admission dependency remains replay-required even if Mode B acquisition later fails and the continuation finalizes as `failed_acquisition`; failed evidence collection does not erase the historical request identity that was attempted. Admission itself performs no network request and acquires no response.
 
