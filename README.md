@@ -30,7 +30,9 @@ Four principles govern the current build:
 
 ## Current state
 
-SupportLoop is currently a **CLI investigation prototype** with the Stage 1 investigation path implemented and persisted as a replayable Investigation Timeline.
+SupportLoop is currently a **CLI investigation prototype**. The canonical investigation path, from Guided Intake through Customer Communication Strategy, is implemented and persisted as a replayable Investigation Timeline. A finalized version 3 investigation can also be extended through a governed child continuation (Slice 14) and can establish an exact external request identity through governed request admission (Slice 15).
+
+The original Stage 1 release scope is not complete. Playground link generation, SDK examples, Investigation Summary, a UI, deployment, the BuiltWithSerpApi submission, and the Explainer v3 study document remain outstanding. See [Planned, not yet implemented](#planned-not-yet-implemented). In this README, "Stage 1 flow" and "Stage 1 Timeline" refer to the canonical investigation steps described below, not to that complete release scope.
 
 ```mermaid
 flowchart TD
@@ -609,6 +611,46 @@ After that judgment is persisted, the two existing downstream consumers apply th
 
 This consumption does not reclassify an observation, merge scopes, or create new evidence. A direct judgment paired with fixture provenance fails closed even if an artifact was altered outside the approved submission and persistence path.
 
+## Slice 14 - Governed Investigation Continuation
+
+SupportLoop now implements the approved child-artifact continuation primitive for finalized Timeline v3 investigations. A continuation never reopens or mutates the completed v3 analysis; it creates a separate append-only child artifact with its own six-stage Continuation Contract v1.
+
+The normative Slice 14 contract, including the cross-observation boundary, failed-acquisition terminal semantics, race-safe single-successor rule, and canonical exact-body equivalence basis, is documented in [`docs/slice-14-governed-investigation-continuation.md`](docs/slice-14-governed-investigation-continuation.md). Continuation RCE is subject-aware: relation subjects do not authorize constituent Response Body diagnosis, while admitted single-response subjects preserve exact response/evidence provenance and diagnostic-knowledge provenance through downstream effects. Continuation lineage is verified transitively before any ancestor-owned request or RCE provenance is consumed. Live continuation mutations first prove that `artifact.context` still exactly matches the persisted `continuation_intake` contract. A finalized predecessor must also pass full deterministic semantic replay, recursively through all continuation ancestors, before it can be canonized into a successor or trusted by descendant replay. The finalized Timeline v3 root is held to the same semantic admission standard before its hash becomes lineage authority: SupportLoop reuses canonical v3 Root Cause Explorer historical validation and finalized deterministic downstream-consumption validation read-only, so a structurally finalized but semantically corrupted root cannot create C1 or validate a descendant even when its current corrupted bytes match the recorded root hash.
+
+CLI entry point:
+
+```bash
+node scripts/continuation-cli.mjs create --investigation <finalized-v3.json> --spec <continuation-spec.json>
+node scripts/continuation-cli.mjs acquire --investigation <finalized-v3.json> --continuation <continuation.json>
+node scripts/continuation-cli.mjs relevance --investigation <finalized-v3.json> --continuation <continuation.json> --submission <judgment.json>
+node scripts/continuation-cli.mjs resume --investigation <finalized-v3.json> --continuation <continuation.json>
+node scripts/continuation-cli.mjs replay --investigation <finalized-v3.json> --continuation <continuation.json>
+```
+
+The governing invariant is unchanged: **SupportLoop can continue investigating without pretending the old investigation was never finished.**
+
+
+## Slice 15 - Governed External Request Admission
+
+SupportLoop now implements the first governed external request-admission primitive. Request admission is a prerequisite identity object, not a continuation action. A CSE may submit one exact SerpApi `https://serpapi.com/search.json` GET URL, and SupportLoop removes approved API-key carriers before any request-admission artifact or temporary file is persisted. The raw credential-bearing input is intentionally discarded.
+
+The normative contract is documented in [`docs/slice-15-governed-external-request-admission.md`](docs/slice-15-governed-external-request-admission.md). `serpapi_search_request_v1` has explicit byte-deterministic query parsing, canonical percent encoding, duplicate handling, query-presence semantics, domain-separated SHA-256 formulas, and a credential-neutral request subject identity. Request roles remain separate CSE-confirmed bindings and never arise from similarity or continuation `targetScopes`.
+
+A finalized admitted request must pass full deterministic Request Admission replay before any continuation or Mode B consumer may use it. That replay revalidates the canonical finalized-v3 root, root hash, immutable intake, credential-free persisted representation, legal redaction attestation, canonical request, request subject identity, role bindings, CSE provenance, and terminal admitted outcome. A continuation references the exact finalized admission artifact digest, so an admission corrupted before first consumption cannot be canonized by hashing its already-corrupted bytes.
+
+The initial production source is `cse_supplied_exact_url`. Contract v1 defines a generic trusted archive assertion shape, but production `system_established_archive` admission remains disabled until a fixed trusted SupportLoop adapter registry entry and race-safe source-assertion claim are implemented. No Search Inspect networking, curl parsing, SDK reconstruction, generic HTTP execution, or admitted-request live execution is included.
+
+CLI entry point:
+
+```bash
+node scripts/request-admission-cli.mjs create --investigation <finalized-v3.json> --spec <request-admission-spec.json>
+node scripts/request-admission-cli.mjs resolve --investigation <finalized-v3.json> --admission <request-admission.json>
+node scripts/request-admission-cli.mjs replay --investigation <finalized-v3.json> --admission <request-admission.json>
+node scripts/request-admission-cli.mjs ref --investigation <finalized-v3.json> --admission <request-admission.json>
+```
+
+A Slice 14 Mode B continuation may use the emitted `request_admission` request reference as a strong-binding target. That request-admission dependency remains replay-required even if Mode B acquisition later fails and the continuation finalizes as `failed_acquisition`; failed evidence collection does not erase the historical request identity that was attempted. Admission itself performs no network request and acquires no response.
+
 ## Corpus and analysis tooling
 
 The local corpus is built from **open issues only** in `serpapi/public-roadmap`.
@@ -812,19 +854,10 @@ The repository owns regression coverage for the strict Verdict Timeline phase ma
 Run it with `SERPAPI_KEY` explicitly removed from the process environment:
 
 ```bash
-env -u SERPAPI_KEY node --test \
-  tests/verdict-timeline.test.mjs \
-  tests/verdict-lifecycle.test.mjs \
-  tests/playground-evidence-relevance-consumption.test.mjs \
-  tests/response-body-evidence.test.mjs \
-  tests/root-cause-explorer.test.mjs \
-  tests/root-cause-explorer-consumption.test.mjs \
-  tests/root-cause-explorer-lifecycle.test.mjs \
-  tests/diagnostic-knowledge-registry.test.mjs \
-  tests/continuation-lifecycle.test.mjs
+env -u SERPAPI_KEY node --test tests/*.test.mjs
 ```
 
-The complete no-credit suite currently contains 221 tests. Slice 14 continuation regressions cover child-artifact immutability, explicit cross-observation relation evidence, relation-subject Response Body RCE exclusion, provenance-complete fixture/stale continuation RCE effects, failed-acquisition terminalization and explicit retry lineage, race-safe single-successor creation, transitive ancestor-hash verification before descendant evidence use, recursive finalized-ancestor semantic replay, canonical finalized-v3 root semantic admission before C1 and descendant replay, pre-mutation immutable-intake validation across acquisition/relevance/resume, canonical sanitized exact-body identity reuse, replay-verifiable distinct external response identity, fail-closed archive evidence when no exact owned request identity exists, fixture direct-reproduction rejection, stale historical scoping, complete target-scope coverage, request-role eligibility, mixed-scope RCE branch/check scoping, deferred-judgment rationale and canonical decision-time provenance, immutable intake/action replay binding, acquisition identity replay binding, required-RCE execution replay, exact `rce_check` provenance, and invalid-spec creation without predecessor-slot consumption. The lifecycle suites do not require `data/issues.json` or an API key. A successful resume therefore demonstrates that Verdict consumed the persisted Timeline checkpoint rather than rerunning matching or evidence collection. Coverage includes version 3 RCE-before-guidance orchestration, exact preservation of a valid partial Next Best Action, fail-closed rejection of inconsistent partial consumption, version 3 and version 2 interrupted-prefix recovery, immutable version 1 and version 2 finalization, RCE replay when the step is terminal or non-terminal, exact response identity, factual no-body skips, result and evidence tampering, zero-knowledge non-upgrade, and retired or revoked exact-version replay without reactivation. Finalized version 3 replay regressions prove read-only acceptance of valid downstream consumption and fail-closed rejection of missing RCE effects, changed RCE-derived actions, and changed Customer Communication effects. The operational consumption matrix proves that live, fresh-cache, stale-cache, and fixture provenance survives effect generation and normal rendering, including request binding, source completeness, and exact diagnostic knowledge references. Separate claimed and unbound binding regressions prove that consumption cannot strengthen request binding. Distinct-observation, same-cache multi-role, non-material, and reported-only regressions prove that RCE operationalization cannot bypass CSE-confirmed relevance scope. Fixture-derived diagnostics remain test or demo provenance, stale diagnostics remain historical, and the nearby documented exact-spelling state remains branch-free and action-free. The Playground relevance consumer suite covers every frozen classification and judgment state, both scopes, same-cache role preservation, distinct-observation preservation, stale direct evidence, and fixture restrictions. The Response Body evidence suite covers the locked Intake boundary, provenance, existing re-run reference reuse, JSON and non-JSON locators, sanitization, invalid UTF-8, exact byte limits, source truncation provenance, and inert treatment of embedded content. The Root Cause Explorer suites cover real locator resolution, exact JSON lexemes, bounded checks, result rendering, deterministic operational effects, replay validation, re-run identity, and the successful insufficient-evidence outcome. The diagnostic knowledge registry suite covers fixed-path loading, governance and trust windows, repository-source verification, approval binding, terminal lifecycle decisions, exact historical resolution, whole-registry integrity, and opaque identities.
+The complete no-credit suite currently contains 238 tests. Slice 15 request-admission regressions cover credential sanitization before any admission artifact is persisted, fail-closed rejection of unsafe or reconstructed input, the byte-deterministic `serpapi_search_request_v1` identity, credential-neutral identity with `no_cache` and an omitted `engine` remaining identity-bearing, semantic admission replay including root tampering, Mode B binding to an admitted request, admission corruption detected before continuation creation, acquisition, relevance persistence, and resume, race-safe single resolution, separate provenance and role bindings for the same request identity, the disabled production archive source, and replay of a failed Mode B continuation's admission dependency. Slice 14 continuation regressions cover child-artifact immutability, explicit cross-observation relation evidence, relation-subject Response Body RCE exclusion, provenance-complete fixture/stale continuation RCE effects, failed-acquisition terminalization and explicit retry lineage, race-safe single-successor creation, transitive ancestor-hash verification before descendant evidence use, recursive finalized-ancestor semantic replay, canonical finalized-v3 root semantic admission before C1 and descendant replay, pre-mutation immutable-intake validation across acquisition/relevance/resume, canonical sanitized exact-body identity reuse, replay-verifiable distinct external response identity, fail-closed archive evidence when no exact owned request identity exists, fixture direct-reproduction rejection, stale historical scoping, complete target-scope coverage, request-role eligibility, mixed-scope RCE branch/check scoping, deferred-judgment rationale and canonical decision-time provenance, immutable intake/action replay binding, acquisition identity replay binding, required-RCE execution replay, exact `rce_check` provenance, and invalid-spec creation without predecessor-slot consumption. The lifecycle suites do not require `data/issues.json` or an API key. A successful resume therefore demonstrates that Verdict consumed the persisted Timeline checkpoint rather than rerunning matching or evidence collection. Coverage includes version 3 RCE-before-guidance orchestration, exact preservation of a valid partial Next Best Action, fail-closed rejection of inconsistent partial consumption, version 3 and version 2 interrupted-prefix recovery, immutable version 1 and version 2 finalization, RCE replay when the step is terminal or non-terminal, exact response identity, factual no-body skips, result and evidence tampering, zero-knowledge non-upgrade, and retired or revoked exact-version replay without reactivation. Finalized version 3 replay regressions prove read-only acceptance of valid downstream consumption and fail-closed rejection of missing RCE effects, changed RCE-derived actions, and changed Customer Communication effects. The operational consumption matrix proves that live, fresh-cache, stale-cache, and fixture provenance survives effect generation and normal rendering, including request binding, source completeness, and exact diagnostic knowledge references. Separate claimed and unbound binding regressions prove that consumption cannot strengthen request binding. Distinct-observation, same-cache multi-role, non-material, and reported-only regressions prove that RCE operationalization cannot bypass CSE-confirmed relevance scope. Fixture-derived diagnostics remain test or demo provenance, stale diagnostics remain historical, and the nearby documented exact-spelling state remains branch-free and action-free. The Playground relevance consumer suite covers every frozen classification and judgment state, both scopes, same-cache role preservation, distinct-observation preservation, stale direct evidence, and fixture restrictions. The Response Body evidence suite covers the locked Intake boundary, provenance, existing re-run reference reuse, JSON and non-JSON locators, sanitization, invalid UTF-8, exact byte limits, source truncation provenance, and inert treatment of embedded content. The Root Cause Explorer suites cover real locator resolution, exact JSON lexemes, bounded checks, result rendering, deterministic operational effects, replay validation, re-run identity, and the successful insufficient-evidence outcome. The diagnostic knowledge registry suite covers fixed-path loading, governance and trust windows, repository-source verification, approval binding, terminal lifecycle decisions, exact historical resolution, whole-registry integrity, and opaque identities.
 
 ## Repository layout
 
@@ -929,20 +962,35 @@ These are known boundaries of the current build, not hidden assumptions:
 
 ## Planned, not yet implemented
 
-The following remain in SupportLoop's product scope but should not be mistaken for current capabilities:
+The following remain in SupportLoop's product scope but should not be mistaken for current capabilities.
 
-- Official Documentation retrieval
-- API Reference retrieval
+Outstanding original Stage 1 commitments:
+
+- Playground link generation
 - SDK examples for curl, Python, and JavaScript
-- SerpApi Blog search
-- Parameter Intelligence
-- Code Review for pasted SDK snippets
 - Investigation Summary
-- Suggested Customer Reply
-- Cost Estimator
+- UI, grouped as Investigation, Decision, and Communication, with intake presented as New Investigation
+- Deployment, which depends on a committable derived index. `data/` is gitignored, so a deployed copy has no corpus. The index must be genuinely derived from the issue corpus rather than a republication of raw issue bodies.
+- BuiltWithSerpApi submission
+- Explainer v3, the companion study document that explains the build's decisions and the alternatives rejected
+
+Later-stage capabilities:
+
+- Stage 2, which depends on a documentation-derived engine and parameter schema index:
+  - Official Documentation retrieval
+  - API Reference retrieval
+  - Parameter Intelligence
+  - Code Review for pasted SDK snippets
+- Stage 3:
+  - SerpApi Blog search
+
+Original product output not yet sequenced:
+
+- Suggested Customer Reply. Current guidance stops at Next Best Action and Customer Communication Strategy. SupportLoop does not draft or send a customer reply, and any future draft would require its own approved boundary.
 
 Deferred beyond the first release:
 
+- Cost Estimator, with a possible Stage 3 pull-forward
 - Interview Mode
 - Ticket Simulator
 - Learning Center
@@ -953,45 +1001,3 @@ Persisted Playground relevance judgments retain classification-aware, scope-pres
 ---
 
 SupportLoop is designed to make a CSE **better informed, not less responsible**.
-
----
-
-## Slice 14 - Governed Investigation Continuation
-
-SupportLoop now implements the approved child-artifact continuation primitive for finalized Timeline v3 investigations. A continuation never reopens or mutates the completed v3 analysis; it creates a separate append-only child artifact with its own six-stage Continuation Contract v1.
-
-The normative Slice 14 contract, including the cross-observation boundary, failed-acquisition terminal semantics, race-safe single-successor rule, and canonical exact-body equivalence basis, is documented in [`docs/slice-14-governed-investigation-continuation.md`](docs/slice-14-governed-investigation-continuation.md). Continuation RCE is subject-aware: relation subjects do not authorize constituent Response Body diagnosis, while admitted single-response subjects preserve exact response/evidence provenance and diagnostic-knowledge provenance through downstream effects. Continuation lineage is verified transitively before any ancestor-owned request or RCE provenance is consumed. Live continuation mutations first prove that `artifact.context` still exactly matches the persisted `continuation_intake` contract. A finalized predecessor must also pass full deterministic semantic replay, recursively through all continuation ancestors, before it can be canonized into a successor or trusted by descendant replay. The finalized Timeline v3 root is held to the same semantic admission standard before its hash becomes lineage authority: SupportLoop reuses canonical v3 Root Cause Explorer historical validation and finalized deterministic downstream-consumption validation read-only, so a structurally finalized but semantically corrupted root cannot create C1 or validate a descendant even when its current corrupted bytes match the recorded root hash.
-
-CLI entry point:
-
-```bash
-node scripts/continuation-cli.mjs create --investigation <finalized-v3.json> --spec <continuation-spec.json>
-node scripts/continuation-cli.mjs acquire --investigation <finalized-v3.json> --continuation <continuation.json>
-node scripts/continuation-cli.mjs relevance --investigation <finalized-v3.json> --continuation <continuation.json> --submission <judgment.json>
-node scripts/continuation-cli.mjs resume --investigation <finalized-v3.json> --continuation <continuation.json>
-node scripts/continuation-cli.mjs replay --investigation <finalized-v3.json> --continuation <continuation.json>
-```
-
-The governing invariant is unchanged: **SupportLoop can continue investigating without pretending the old investigation was never finished.**
-
-
-## Slice 15 - Governed External Request Admission
-
-SupportLoop now implements the first governed external request-admission primitive. Request admission is a prerequisite identity object, not a continuation action. A CSE may submit one exact SerpApi `https://serpapi.com/search.json` GET URL, and SupportLoop removes approved API-key carriers before any request-admission artifact or temporary file is persisted. The raw credential-bearing input is intentionally discarded.
-
-The normative contract is documented in [`docs/slice-15-governed-external-request-admission.md`](docs/slice-15-governed-external-request-admission.md). `serpapi_search_request_v1` has explicit byte-deterministic query parsing, canonical percent encoding, duplicate handling, query-presence semantics, domain-separated SHA-256 formulas, and a credential-neutral request subject identity. Request roles remain separate CSE-confirmed bindings and never arise from similarity or continuation `targetScopes`.
-
-A finalized admitted request must pass full deterministic Request Admission replay before any continuation or Mode B consumer may use it. That replay revalidates the canonical finalized-v3 root, root hash, immutable intake, credential-free persisted representation, legal redaction attestation, canonical request, request subject identity, role bindings, CSE provenance, and terminal admitted outcome. A continuation references the exact finalized admission artifact digest, so an admission corrupted before first consumption cannot be canonized by hashing its already-corrupted bytes.
-
-The initial production source is `cse_supplied_exact_url`. Contract v1 defines a generic trusted archive assertion shape, but production `system_established_archive` admission remains disabled until a fixed trusted SupportLoop adapter registry entry and race-safe source-assertion claim are implemented. No Search Inspect networking, curl parsing, SDK reconstruction, generic HTTP execution, or admitted-request live execution is included.
-
-CLI entry point:
-
-```bash
-node scripts/request-admission-cli.mjs create --investigation <finalized-v3.json> --spec <request-admission-spec.json>
-node scripts/request-admission-cli.mjs resolve --investigation <finalized-v3.json> --admission <request-admission.json>
-node scripts/request-admission-cli.mjs replay --investigation <finalized-v3.json> --admission <request-admission.json>
-node scripts/request-admission-cli.mjs ref --investigation <finalized-v3.json> --admission <request-admission.json>
-```
-
-A Slice 14 Mode B continuation may use the emitted `request_admission` request reference as a strong-binding target. That request-admission dependency remains replay-required even if Mode B acquisition later fails and the continuation finalizes as `failed_acquisition`; failed evidence collection does not erase the historical request identity that was attempted. Admission itself performs no network request and acquires no response.
