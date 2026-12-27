@@ -320,11 +320,14 @@ const MATCHING_PROVENANCE_KEYS = [
 // caller; a present record must have exactly the approved shape.
 export function assertEngineCatalogProvenanceShape(value, kind, label) {
   const keys = kind === 'issue_matching' ? MATCHING_PROVENANCE_KEYS : INTAKE_PROVENANCE_KEYS;
-  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+  if (
+    value === null || typeof value !== 'object' || Array.isArray(value) ||
+    ![Object.prototype, null].includes(Object.getPrototypeOf(value))
+  ) {
     throw new Error(`${label} must be a plain object`);
   }
   const actual = Object.keys(value).sort();
-  if (actual.join(',') !== keys.join(',')) {
+  if (actual.length !== keys.length || actual.some((key, i) => key !== keys[i])) {
     throw new Error(`${label} does not have the approved engine_catalog_provenance_v1 fields`);
   }
   if (value.contract !== ENGINE_CATALOG_PROVENANCE_CONTRACT) {
@@ -335,8 +338,10 @@ export function assertEngineCatalogProvenanceShape(value, kind, label) {
       throw new Error(`${label}.${field} must be a lowercase SHA-256`);
     }
   }
-  if (!Number.isInteger(value.engineEntryCount) || value.engineEntryCount < 1) {
-    throw new Error(`${label}.engineEntryCount must be a positive integer`);
+  // This field records the length of an actual JavaScript array.
+  if (!Number.isSafeInteger(value.engineEntryCount) ||
+      value.engineEntryCount < 1 || value.engineEntryCount > 0xffffffff) {
+    throw new Error(`${label}.engineEntryCount must be a positive integer within array length limits`);
   }
   if (kind === 'issue_matching') {
     if (value.derivationRule !== ENGINE_CATALOG_DERIVATION_RULE) {

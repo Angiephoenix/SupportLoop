@@ -210,12 +210,10 @@ function selectedIssueFromMatching(step) {
 // this provenance or had it removed, and the records are not authenticated.
 function assertOptionalEngineCatalogProvenance(timeline) {
   const intakeProvenance = timeline[0].provenance;
-  const intakeCatalog =
-    isPlainObject(intakeProvenance) &&
-    Object.prototype.hasOwnProperty.call(intakeProvenance, 'engineCatalog')
-      ? intakeProvenance.engineCatalog
-      : undefined;
-  if (intakeCatalog !== undefined) {
+  const hasIntakeCatalog = isPlainObject(intakeProvenance) &&
+    Object.hasOwn(intakeProvenance, 'engineCatalog');
+  const intakeCatalog = hasIntakeCatalog ? intakeProvenance.engineCatalog : undefined;
+  if (hasIntakeCatalog) {
     assertEngineCatalogProvenanceShape(
       intakeCatalog,
       'guided_intake',
@@ -243,7 +241,7 @@ function assertOptionalEngineCatalogProvenance(timeline) {
     );
   }
   if (
-    intakeCatalog !== undefined &&
+    hasIntakeCatalog &&
     (intakeCatalog.engineEntriesSha256 !== matchingCatalog.engineEntriesSha256 ||
       intakeCatalog.engineEntryCount !== matchingCatalog.engineEntryCount)
   ) {

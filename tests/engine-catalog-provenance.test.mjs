@@ -565,3 +565,34 @@ test('R1d relevance submission still resolves the existing corpus SHA-256 refere
     /does not match the investigation corpus/
   );
 });
+
+test('R1d an explicitly undefined intake catalog is not legacy absence', () => {
+  const artifact = makeArtifact([guidedIntakeStep()]);
+  artifact.timeline[0].provenance = { engineCatalog: undefined };
+  assert.throws(() => assertLegalVerdictTimelinePhase(artifact), /engineCatalog must be a plain object/);
+});
+
+test('R1d only plain catalog records are valid, including on the matching side', async (t) => {
+  const catalog = await catalogFor(t, 'class', deriveCatalogText(CORPUS));
+  for (const index of [0, 1]) {
+    const artifact = makeMatchedCheckpoint();
+    const record = index ? matchingRecord(catalog, TEST_CORPUS_SHA256) : intakeRecord(catalog);
+    const step = artifact.timeline[index];
+    step.provenance = { ...step.provenance, engineCatalog: Object.assign(new Date(), record) };
+    assert.throws(() => assertLegalVerdictTimelinePhase(artifact), /must be a plain object/);
+    step.provenance.engineCatalog = Object.assign(Object.create(null), record);
+    assert.doesNotThrow(() => assertLegalVerdictTimelinePhase(artifact));
+  }
+});
+
+test('R1d impossible vocabulary sizes cannot survive JSON replay', async (t) => {
+  const catalog = await catalogFor(t, 'oversize', deriveCatalogText(CORPUS));
+  for (const count of [2 ** 32, Number.MAX_SAFE_INTEGER + 1, 1e100]) {
+    for (const side of ['intake', 'matching']) {
+      const record = side === 'intake' ? intakeRecord(catalog) : matchingRecord(catalog, TEST_CORPUS_SHA256);
+      record.engineEntryCount = count;
+      const artifact = withProvenance(makeMatchedCheckpoint(), { [side]: record });
+      assert.throws(() => assertLegalVerdictTimelinePhase(artifact), /engineEntryCount/);
+    }
+  }
+});
