@@ -562,7 +562,11 @@ function describeAge(outcome) {
 }
 
 function printOutcomeBody(outcome, label) {
-  console.log(outcome.stateLabel ?? outcome.state);
+  const fixture = outcome.servedFrom === SOURCE_FIXTURE;
+  const cached = outcome.servedFrom?.startsWith(SOURCE_CACHE);
+  if (fixture) console.log('Saved demonstration only. No live request or verified reproduction.');
+  else if (cached) console.log('Retrieved an earlier result from the local cache.');
+  else console.log(outcome.stateLabel ?? outcome.state);
   if (outcome.reason) console.log(outcome.reason);
 
   if (outcome.link) {
@@ -579,9 +583,9 @@ function printOutcomeBody(outcome, label) {
       .filter(([k]) => k !== 'engine')
       .map(([k, v]) => `${k}=${v}`)
       .join('  ');
-    console.log(`parameters sent: ${shown || '(engine only)'}`);
+    console.log(`request parameters: ${shown || '(engine only)'}`);
     if (stripped.length) {
-      console.log(`parameters removed before sending: ${stripped.join(', ')}`);
+      console.log(`excluded parameters: ${stripped.join(', ')}`);
     }
   }
 
@@ -600,14 +604,14 @@ function printOutcomeBody(outcome, label) {
   // Only claim something about a search that actually ran, and date the claim.
   // A cached result describes the moment it was retrieved, not the moment it
   // is being read, and that gap grows every day the entry sits on disk.
-  if (outcome.state === STATE_RERAN) {
+  if (outcome.state === STATE_RERAN && !fixture) {
     console.log(
       `\nThis is what that search returned ${describeAge(outcome)}. Whether it matches the customer's report is the Customer Success Engineer's call.`
     );
   }
 }
 
-export function printRerun(outcome, { heading = '\n=== 4. LIVE RE-RUN ===\n' } = {}) {
+export function printRerun(outcome, { heading = '\n=== 4. REPORTED SEARCH ===\n' } = {}) {
   console.log(heading);
   printOutcomeBody(outcome, 'reported search');
 }
@@ -621,10 +625,10 @@ export function printCustomerRerun(customerOutcome, issueOutcome) {
   if (!customerOutcome.parsed || !issueOutcome?.parsed) return;
 
   const paramCmp = compareParams(customerOutcome.parsed.params, issueOutcome.parsed.params);
-  console.log('\nRequest comparison, did the customer send the same request:');
+  console.log('\nRequest comparison, do the parsed parameters match:');
 
   if (paramCmp.identical) {
-    console.log('  identical parameters. The customer is running the search that was reported.');
+    console.log('  The compared parameters match. That alone cannot establish the same result.');
   } else {
     for (const d of paramCmp.differing) {
       console.log(`  ${d.key}: customer "${d.first}", reported "${d.second}"`);
@@ -636,7 +640,7 @@ export function printCustomerRerun(customerOutcome, issueOutcome) {
 
   if (customerOutcome.state !== STATE_RERAN || issueOutcome.state !== STATE_RERAN) return;
 
-  console.log('\nResponse comparison, did the platform behave the same way:');
+  console.log('\nResponse comparison, do the result arrays and counts match:');
 
   // Identical parameters produce an identical cache key, so both paths read
   // one stored payload. Diffing it against itself would always report
@@ -647,8 +651,7 @@ export function printCustomerRerun(customerOutcome, issueOutcome) {
     customerOutcome.cacheKey === issueOutcome.cacheKey;
 
   if (sameSearch) {
-    console.log('  Both searches carry the same parameters, so this is one search. It ran once and the same stored response was served to both paths.');
-    console.log('  There is one response here, so there is nothing to compare it against. Whether a second run of that search returns the same thing is a separate question, and this tool runs a reported search once.');
+    console.log('  Both paths reference one stored response. There is no second independent observation.');
     return;
   }
 

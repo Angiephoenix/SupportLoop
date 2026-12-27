@@ -61,14 +61,14 @@ export const EVIDENCE_CATEGORIES = [
     consumers: ['Live re-run', 'Parameter comparison'],
     live: true,
     question: 'Could you share the SerpApi playground link for the search you ran?',
-    why: 'I will re-run that exact search and compare its parameters against the search attached to the matching issue, so we can tell whether you are running the same request that was reported.',
+    why: 'I can compare the supplied search parameters with the reported example and check for available results. Leave out credentials and sensitive data.',
   },
   {
     id: 'environment',
     label: 'Environment (location, domain, device, language)',
     consumers: ['Live re-run parameters'],
     live: false,
-    unlock: 'Available when playground link generation is enabled',
+    unlock: 'Environment details are read from a supplied Playground URL. Separate entry is unavailable.',
   },
   {
     id: 'response',
