@@ -25,7 +25,11 @@ import { createInterface } from 'node:readline/promises';
 import { stdin as input, stdout as output } from 'node:process';
 import { pathToFileURL } from 'node:url';
 
-import { loadKnownEngines, detectEngineInQuery } from './match.mjs';
+import {
+  detectEngineInQuery,
+  engineCatalogIntakeProvenance,
+  loadEngineCatalog,
+} from './match.mjs';
 import { extractPlaygroundLinks } from './rerun.mjs';
 import {
   createInvestigation,
@@ -342,7 +346,11 @@ async function main() {
   }
 
   const intakeStartedAt = new Date().toISOString();
-  const knownEngines = await loadKnownEngines();
+  // One catalog snapshot serves the whole session: detection, validation of a
+  // supplied engine, and the provenance recorded below. It is not re-read at
+  // finalization, so the record names the vocabulary that was actually used.
+  const catalog = await loadEngineCatalog();
+  const knownEngines = catalog.engines;
   const state = detectEvidence(createEvidenceState(text), knownEngines);
 
   console.log(`Customer says: "${state.customerDescription}"`);
@@ -397,6 +405,7 @@ async function main() {
     provenance: {
       component: 'scripts/intake.mjs',
       askOrder: [...ASK_ORDER],
+      engineCatalog: engineCatalogIntakeProvenance(catalog),
     },
     result: {
       matcherQueryText: state.matcherQueryText,

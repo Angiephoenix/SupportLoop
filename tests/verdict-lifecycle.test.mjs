@@ -13,6 +13,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
+import { deriveCatalogText } from '../scripts/match.mjs';
 import {
   assertLegalVerdictTimelinePhase,
   CANONICAL_VERDICT_TIMELINE_STEP_IDS,
@@ -800,7 +801,7 @@ test('a no-match prefix finalizes every downstream step with the existing reason
   await assertPathAbsent(path.join(workingDirectory, 'data'));
 });
 
-test('fresh Guided Intake reaches canonical no-match finalization against an isolated empty corpus', async (t) => {
+test('fresh Guided Intake reaches canonical no-match finalization when no corpus issue is a matching candidate', async (t) => {
   const { workingDirectory, investigationPath } = await makeTempCase(
     t,
     'fresh-no-match'
@@ -809,10 +810,26 @@ test('fresh Guided Intake reaches canonical no-match finalization against an iso
   const cacheDirectory = path.join(dataDirectory, 'cache');
   const budgetPath = path.join(dataDirectory, 'budget.json');
   await mkdir(dataDirectory, { recursive: true });
-  await writeJson(path.join(dataDirectory, 'issues.json'), []);
-  // A usable engine catalog is required evidence. The corpus stays empty so
-  // the no-match path is still what this test exercises.
-  await writeFile(path.join(dataDirectory, 'prefixes.txt'), '1\tGoogle Shopping API\n', 'utf8');
+  // One synthetic issue that shares no query term, so the no-match path is
+  // still what this test exercises. The engine catalog is the one derived from
+  // this corpus, as R1d requires.
+  const unrelatedCorpus = [
+    {
+      number: 1,
+      title: '[Google Shopping API] Currency symbol missing',
+      body: 'The price currency symbol is absent in product listings.',
+      html_url: 'https://github.com/serpapi/public-roadmap/issues/1',
+      state: 'open',
+      created_at: '2026-07-01T00:00:00Z',
+      updated_at: '2026-07-20T00:00:00Z',
+      comments: 0,
+      user_login: 'synthetic',
+      labels: ['status: queued'],
+      reactions: null,
+    },
+  ];
+  await writeJson(path.join(dataDirectory, 'issues.json'), unrelatedCorpus);
+  await writeFile(path.join(dataDirectory, 'prefixes.txt'), deriveCatalogText(unrelatedCorpus), 'utf8');
   await writeJson(
     investigationPath,
     makeArtifact([guidedIntakeStep()])

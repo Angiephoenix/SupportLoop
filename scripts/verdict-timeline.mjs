@@ -28,6 +28,7 @@ import {
   assertValidRootCauseExplorerTimelineStep,
   ROOT_CAUSE_EXPLORER_STEP_ID,
 } from './root-cause-explorer-lifecycle.mjs';
+import { assertEngineCatalogProvenanceShape } from './match.mjs';
 
 export const GUIDED_INTAKE_STEP_ID = 'guided_intake';
 export const ISSUE_MATCHING_STEP_ID = 'issue_matching';
@@ -197,6 +198,59 @@ function selectedIssueFromMatching(step) {
   }
 
   return selectedIssue;
+}
+
+// Engine catalog provenance is optional: artifacts written before it existed
+// carry neither record and keep their original meaning. A record that is
+// present must have its exact approved shape, issue_matching's record must
+// name the corpus already recorded beside it, and when both records exist they
+// must name the same vocabulary. fileSha256 may differ, because raw catalog
+// files can carry the same vocabulary. Nothing here reads a current catalog or
+// reruns matching. An absent record cannot show whether an artifact predates
+// this provenance or had it removed, and the records are not authenticated.
+function assertOptionalEngineCatalogProvenance(timeline) {
+  const intakeProvenance = timeline[0].provenance;
+  const intakeCatalog =
+    isPlainObject(intakeProvenance) &&
+    Object.prototype.hasOwnProperty.call(intakeProvenance, 'engineCatalog')
+      ? intakeProvenance.engineCatalog
+      : undefined;
+  if (intakeCatalog !== undefined) {
+    assertEngineCatalogProvenanceShape(
+      intakeCatalog,
+      'guided_intake',
+      'guided_intake.provenance.engineCatalog'
+    );
+  }
+
+  if (timeline.length < 2) return;
+  const matchingProvenance = timeline[1].provenance;
+  if (
+    !isPlainObject(matchingProvenance) ||
+    !Object.prototype.hasOwnProperty.call(matchingProvenance, 'engineCatalog')
+  ) {
+    return;
+  }
+  const matchingCatalog = matchingProvenance.engineCatalog;
+  assertEngineCatalogProvenanceShape(
+    matchingCatalog,
+    'issue_matching',
+    'issue_matching.provenance.engineCatalog'
+  );
+  if (matchingCatalog.checkedAgainstCorpusSha256 !== matchingProvenance.corpus?.sha256) {
+    throw new Error(
+      'issue_matching.provenance.engineCatalog.checkedAgainstCorpusSha256 must equal issue_matching.provenance.corpus.sha256'
+    );
+  }
+  if (
+    intakeCatalog !== undefined &&
+    (intakeCatalog.engineEntriesSha256 !== matchingCatalog.engineEntriesSha256 ||
+      intakeCatalog.engineEntryCount !== matchingCatalog.engineEntryCount)
+  ) {
+    throw new Error(
+      'guided_intake and issue_matching engine catalog provenance name different engine vocabularies'
+    );
+  }
 }
 
 function assertNoMatchPrefix(timeline) {
@@ -374,6 +428,7 @@ export function assertLegalVerdictTimelinePhase(artifact) {
   if (timeline[0].status !== TIMELINE_STATUS_COMPLETED) {
     throw new Error('guided_intake must be completed');
   }
+  assertOptionalEngineCatalogProvenance(timeline);
 
   if (timeline.length === 1) {
     return {

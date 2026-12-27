@@ -7,6 +7,8 @@
 import { readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 
+import { deriveCatalogEntries, deriveCatalogText } from './match.mjs';
+
 const DATA_PATH = path.join(process.cwd(), 'data', 'issues.json');
 const PREFIXES_PATH = path.join(process.cwd(), 'data', 'prefixes.txt');
 
@@ -155,20 +157,11 @@ function printEvidenceCompleteness(issues) {
 async function writePrefixList(issues) {
   console.log('\n=== 2. PREFIX LIST ===\n');
 
-  const counts = new Map();
-  for (const issue of issues) {
-    const match = (issue.title || '').trim().match(/^\[([^\]]+)\]/);
-    if (match) {
-      const prefix = match[1];
-      counts.set(prefix, (counts.get(prefix) || 0) + 1);
-    }
-  }
+  // The derivation is shared with the engine-catalog check in match.mjs so the
+  // writer and the check cannot disagree about what the catalog should be.
+  await writeFile(PREFIXES_PATH, deriveCatalogText(issues), 'utf8');
 
-  const sorted = [...counts.entries()].sort((a, b) => b[1] - a[1]);
-  const lines = sorted.map(([prefix, count]) => `${count}\t${prefix}`).join('\n');
-  await writeFile(PREFIXES_PATH, lines + (lines ? '\n' : ''), 'utf8');
-
-  console.log(`Distinct prefixes written to data/prefixes.txt: ${sorted.length}`);
+  console.log(`Distinct prefixes written to data/prefixes.txt: ${deriveCatalogEntries(issues).length}`);
 }
 
 function printUnprefixedTitles(issues) {

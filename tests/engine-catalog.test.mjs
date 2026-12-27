@@ -7,6 +7,7 @@ import test from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import {
+  deriveCatalogText,
   detectEngineInQuery,
   EngineCatalogUnavailableError,
   loadKnownEngines,
@@ -100,14 +101,18 @@ function childEnv(extra = {}) {
   return env;
 }
 
-async function makeCase(t, name, { catalog = VALID_CATALOG, corpus = CORPUS } = {}) {
+// Since R1d, a catalog used against a corpus must carry the vocabulary
+// derived from that corpus, so the default catalog is derived from it.
+// Loader-level tests pass VALID_CATALOG explicitly.
+async function makeCase(t, name, { catalog = 'derived', corpus = CORPUS } = {}) {
   const dir = await mkdtemp(path.join(tmpdir(), `supportloop-r1c-${name}-`));
   t.after(async () => rm(dir, { recursive: true, force: true }));
   const dataDir = path.join(dir, 'data');
   await mkdir(dataDir, { recursive: true });
   await writeFile(path.join(dataDir, 'issues.json'), `${JSON.stringify(corpus, null, 2)}\n`, 'utf8');
   const catalogPath = path.join(dataDir, 'prefixes.txt');
-  if (catalog === 'directory') await mkdir(catalogPath);
+  if (catalog === 'derived') await writeFile(catalogPath, deriveCatalogText(corpus), 'utf8');
+  else if (catalog === 'directory') await mkdir(catalogPath);
   else if (catalog !== null) await writeFile(catalogPath, catalog, 'utf8');
   return { dir, dataDir, catalogPath };
 }
@@ -169,7 +174,7 @@ test('R1c an empty or entirely unusable catalog cannot silently disable engine m
 });
 
 test('R1c a valid catalog keeps the exact engine list, exclusions, and detection', async (t) => {
-  const { catalogPath } = await makeCase(t, 'valid');
+  const { catalogPath } = await makeCase(t, 'valid', { catalog: VALID_CATALOG });
   const engines = await loadKnownEngines(catalogPath);
   assert.deepEqual(engines, VALID_ENGINES);
 
@@ -257,7 +262,7 @@ test('R1c standalone Re-run makes no SerpApi request when the catalog is unavail
 
   // Negative control: with a valid catalog the same setup does reach fetch,
   // so the recorder would see a request if one were made.
-  const control = await attempt('rerun-valid', VALID_CATALOG);
+  const control = await attempt('rerun-valid', 'derived');
   assert.equal(control.calls, 1, 'the network recorder observes a real attempt');
 
   for (const [name, catalog] of [['rerun-missing', null], ['rerun-empty', '']]) {

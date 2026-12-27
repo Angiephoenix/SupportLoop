@@ -12,7 +12,9 @@ import { pathToFileURL } from 'node:url';
 import {
   buildIndex,
   search,
-  loadKnownEngines,
+  assertCatalogMatchesCorpus,
+  engineCatalogMatchingProvenance,
+  loadEngineCatalog,
   daysBetween,
   DATA_PATH,
 } from './match.mjs';
@@ -853,6 +855,12 @@ async function printFooter({ artifact = null } = {}) {
     console.log(
       `Corpus file modified: ${modifiedAt ?? 'not recorded in persisted matching provenance'}`
     );
+    const engineCatalog = matchingStep?.provenance?.engineCatalog;
+    console.log(
+      engineCatalog
+        ? `Engine vocabulary: ${engineCatalog.engineEntryCount} engines, ${engineCatalog.engineEntriesSha256.slice(0, 12)}, checked against corpus ${engineCatalog.checkedAgainstCorpusSha256.slice(0, 12)}`
+        : 'Engine catalog provenance: not recorded'
+    );
   } else {
     try {
       const st = await stat(DATA_PATH);
@@ -1108,7 +1116,23 @@ async function main() {
     : null;
 
   const idx = buildIndex(issues);
-  const knownEngines = await loadKnownEngines();
+  // The catalog must match the vocabulary derived from this corpus snapshot,
+  // and, when Guided Intake recorded the vocabulary it used, that vocabulary
+  // must be the same one. Both checks run before anything is ranked, recorded,
+  // or requested.
+  const catalog = await loadEngineCatalog();
+  assertCatalogMatchesCorpus(catalog, issues);
+  const intakeCatalog = investigationState?.artifact.timeline[0]?.provenance?.engineCatalog;
+  if (
+    intakeCatalog !== undefined &&
+    (intakeCatalog.engineEntriesSha256 !== catalog.engineEntriesSha256 ||
+      intakeCatalog.engineEntryCount !== catalog.engineEntryCount)
+  ) {
+    throw new Error(
+      'Guided Intake used a different engine vocabulary than the catalog checked against this corpus; re-run Guided Intake'
+    );
+  }
+  const knownEngines = catalog.engines;
   const structuredEngine =
     investigationState?.artifact.context.evidence?.engine?.value ?? null;
 
@@ -1160,6 +1184,7 @@ async function main() {
     provenance: {
       component: 'scripts/match.mjs',
       corpus: corpusProvenance,
+      engineCatalog: engineCatalogMatchingProvenance(catalog, corpusProvenance?.sha256),
     },
     result: {
       selectedIssue:

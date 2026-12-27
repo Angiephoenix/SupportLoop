@@ -5,6 +5,7 @@
 // evidence floor, and query synonym expansion.
 // Usage: node scripts/match.mjs "Google Jobs location field shows Anywhere"
 
+import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { pathToFileURL } from 'node:url';
 import path from 'node:path';
@@ -167,16 +168,41 @@ export class EngineCatalogUnavailableError extends Error {
   }
 }
 
-export async function loadKnownEngines(catalogPath = PREFIXES_PATH) {
-  let raw;
-  try {
-    raw = await readFile(catalogPath, 'utf8');
-  } catch (err) {
-    throw new EngineCatalogUnavailableError(
-      `could not be read (${typeof err?.code === 'string' ? err.code : 'read error'})`
-    );
-  }
+// ---- Engine catalog derivation, identity, and corpus check ----------------
+// data/prefixes.txt is derived from the corpus titles by inspect-corpus.mjs,
+// which calls deriveCatalogText so the writer and the check below share one
+// rule. Matching consumes only the ordered normalized vocabulary parsed from
+// the catalog, so that vocabulary is what gets compared and hashed. Raw catalog
+// files with different counts, or from different corpus generations, can
+// produce the same vocabulary; equal vocabularies are functionally equivalent
+// for matching, which is all the check claims. It never proves which corpus a
+// catalog file was generated from.
+export const ENGINE_CATALOG_PROVENANCE_CONTRACT = 'engine_catalog_provenance_v1';
+export const ENGINE_CATALOG_DERIVATION_RULE = 'title_prefix_catalog_v1';
+const ENGINE_VOCABULARY_DOMAIN = 'SupportLoop:engine_vocabulary:v1\0';
 
+// Bracketed title prefixes with their counts, most frequent first. The sort is
+// stable, so equal counts keep their first-occurrence order in the corpus.
+export function deriveCatalogEntries(issues) {
+  const counts = new Map();
+  for (const issue of issues) {
+    const match = (issue.title || '').trim().match(/^\[([^\]]+)\]/);
+    if (match) {
+      const prefix = match[1];
+      counts.set(prefix, (counts.get(prefix) || 0) + 1);
+    }
+  }
+  return [...counts.entries()].sort((a, b) => b[1] - a[1]);
+}
+
+export function deriveCatalogText(issues) {
+  const lines = deriveCatalogEntries(issues)
+    .map(([prefix, count]) => `${count}\t${prefix}`)
+    .join('\n');
+  return lines + (lines ? '\n' : '');
+}
+
+function parseCatalogVocabulary(raw) {
   const seen = new Map(); // normalized -> tokens
   for (const line of raw.split('\n')) {
     if (!line.trim()) continue;
@@ -191,18 +217,135 @@ export async function loadKnownEngines(catalogPath = PREFIXES_PATH) {
     }
   }
 
-  // Individual blank, malformed, or non-engine lines are still skipped, but a
-  // catalog with no usable engine entry at all cannot support engine-aware
-  // matching and is refused.
-  if (seen.size === 0) {
-    throw new EngineCatalogUnavailableError('contains no usable engine prefix entries');
-  }
-
   // Longest token sequence first, then longest string, so the greediest
   // match is checked first when detecting an engine in free text.
   return [...seen.entries()]
     .map(([normalized, tokens]) => ({ normalized, tokens }))
     .sort((a, b) => b.tokens.length - a.tokens.length || b.normalized.length - a.normalized.length);
+}
+
+// Individual blank, malformed, or non-engine lines are still skipped, but a
+// catalog with no usable engine entry at all cannot support engine-aware
+// matching and is refused.
+export function parseCatalogText(raw) {
+  const engines = parseCatalogVocabulary(raw);
+  if (engines.length === 0) {
+    throw new EngineCatalogUnavailableError('contains no usable engine prefix entries');
+  }
+  return engines;
+}
+
+// SHA-256 of a domain separator followed by the JSON array of normalized
+// engine strings in matching order. Normalized strings contain only [a-z0-9]
+// and single spaces, so this serialization is unambiguous.
+export function engineVocabularySha256(engines) {
+  return createHash('sha256')
+    .update(`${ENGINE_VOCABULARY_DOMAIN}${JSON.stringify(engines.map((e) => e.normalized))}`, 'utf8')
+    .digest('hex');
+}
+
+// Reads the catalog once as bytes. The file hash, the strict UTF-8 decoding,
+// and the parsed vocabulary all come from that one read. Any byte-order mark
+// is kept in the text, as the previous utf8 read kept it.
+export async function loadEngineCatalog(catalogPath = PREFIXES_PATH) {
+  let bytes;
+  try {
+    bytes = await readFile(catalogPath);
+  } catch (err) {
+    throw new EngineCatalogUnavailableError(
+      `could not be read (${typeof err?.code === 'string' ? err.code : 'read error'})`
+    );
+  }
+  let raw;
+  try {
+    raw = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
+  } catch {
+    throw new EngineCatalogUnavailableError('is not valid UTF-8');
+  }
+  const engines = parseCatalogText(raw);
+  return {
+    engines,
+    fileSha256: createHash('sha256').update(bytes).digest('hex'),
+    engineEntriesSha256: engineVocabularySha256(engines),
+    engineEntryCount: engines.length,
+  };
+}
+
+export async function loadKnownEngines(catalogPath = PREFIXES_PATH) {
+  return (await loadEngineCatalog(catalogPath)).engines;
+}
+
+// Fails closed unless the loaded catalog's ordered vocabulary equals the
+// vocabulary derived from the corpus snapshot already in memory.
+export function assertCatalogMatchesCorpus(catalog, issues) {
+  const derived = parseCatalogVocabulary(deriveCatalogText(issues)).map((e) => e.normalized);
+  const loaded = catalog.engines.map((e) => e.normalized);
+  const equal =
+    derived.length === loaded.length && derived.every((value, index) => value === loaded[index]);
+  if (!equal) {
+    throw new EngineCatalogUnavailableError(
+      'does not match the engine vocabulary derived from the corpus being ranked'
+    );
+  }
+}
+
+export function engineCatalogIntakeProvenance(catalog) {
+  return {
+    contract: ENGINE_CATALOG_PROVENANCE_CONTRACT,
+    fileSha256: catalog.fileSha256,
+    engineEntriesSha256: catalog.engineEntriesSha256,
+    engineEntryCount: catalog.engineEntryCount,
+  };
+}
+
+// checkedAgainstCorpusSha256 records that assertCatalogMatchesCorpus passed
+// against that corpus snapshot, not that the catalog file was generated from it.
+export function engineCatalogMatchingProvenance(catalog, corpusSha256) {
+  return {
+    ...engineCatalogIntakeProvenance(catalog),
+    derivationRule: ENGINE_CATALOG_DERIVATION_RULE,
+    checkedAgainstCorpusSha256: corpusSha256,
+  };
+}
+
+const SHA256_HEX = /^[0-9a-f]{64}$/;
+const INTAKE_PROVENANCE_KEYS = ['contract', 'engineEntriesSha256', 'engineEntryCount', 'fileSha256'].sort();
+const MATCHING_PROVENANCE_KEYS = [
+  ...INTAKE_PROVENANCE_KEYS,
+  'checkedAgainstCorpusSha256',
+  'derivationRule',
+].sort();
+
+// Shape check for a persisted engineCatalog record. Absence is handled by the
+// caller; a present record must have exactly the approved shape.
+export function assertEngineCatalogProvenanceShape(value, kind, label) {
+  const keys = kind === 'issue_matching' ? MATCHING_PROVENANCE_KEYS : INTAKE_PROVENANCE_KEYS;
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+    throw new Error(`${label} must be a plain object`);
+  }
+  const actual = Object.keys(value).sort();
+  if (actual.join(',') !== keys.join(',')) {
+    throw new Error(`${label} does not have the approved engine_catalog_provenance_v1 fields`);
+  }
+  if (value.contract !== ENGINE_CATALOG_PROVENANCE_CONTRACT) {
+    throw new Error(`${label}.contract is not ${ENGINE_CATALOG_PROVENANCE_CONTRACT}`);
+  }
+  for (const field of ['fileSha256', 'engineEntriesSha256']) {
+    if (typeof value[field] !== 'string' || !SHA256_HEX.test(value[field])) {
+      throw new Error(`${label}.${field} must be a lowercase SHA-256`);
+    }
+  }
+  if (!Number.isInteger(value.engineEntryCount) || value.engineEntryCount < 1) {
+    throw new Error(`${label}.engineEntryCount must be a positive integer`);
+  }
+  if (kind === 'issue_matching') {
+    if (value.derivationRule !== ENGINE_CATALOG_DERIVATION_RULE) {
+      throw new Error(`${label}.derivationRule is not ${ENGINE_CATALOG_DERIVATION_RULE}`);
+    }
+    if (typeof value.checkedAgainstCorpusSha256 !== 'string' || !SHA256_HEX.test(value.checkedAgainstCorpusSha256)) {
+      throw new Error(`${label}.checkedAgainstCorpusSha256 must be a lowercase SHA-256`);
+    }
+  }
 }
 
 export function containsSequence(haystack, needle) {
@@ -441,7 +584,9 @@ async function main() {
   const issues = JSON.parse(raw);
 
   const idx = buildIndex(issues);
-  const knownEngines = await loadKnownEngines();
+  const catalog = await loadEngineCatalog();
+  assertCatalogMatchesCorpus(catalog, issues);
+  const knownEngines = catalog.engines;
 
   const { results, queryTerms, expansions, queryEngine } = search(idx, queryText, knownEngines);
   const now = new Date();

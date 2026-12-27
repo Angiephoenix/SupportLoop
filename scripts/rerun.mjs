@@ -31,7 +31,8 @@ import path from 'node:path';
 import {
   buildIndex,
   search,
-  loadKnownEngines,
+  assertCatalogMatchesCorpus,
+  loadEngineCatalog,
   DATA_PATH,
   NON_ENGINE_PREFIXES,
 } from './match.mjs';
@@ -697,8 +698,9 @@ async function main() {
   const issues = JSON.parse(raw);
 
   const idx = buildIndex(issues);
-  const knownEngines = await loadKnownEngines();
-  const { results } = search(idx, queryText, knownEngines);
+  const catalog = await loadEngineCatalog();
+  assertCatalogMatchesCorpus(catalog, issues);
+  const { results } = search(idx, queryText, catalog.engines);
 
   console.log(`Query: "${queryText}"`);
 
